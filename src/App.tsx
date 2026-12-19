@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   Scroll,
   Globe,
@@ -41,8 +41,22 @@ import {
   findMatchingStudents,
   findBestStudentMatch,
 } from './data/classStudents';
-import { fetchLeaderboard, saveTestResult, LeaderboardEntry } from './firebase';
-import { ChatModal, ActiveChatTarget } from './components/ChatModal';
+import {
+  fetchLeaderboard,
+  saveTestResult,
+  LeaderboardEntry,
+  ChatChannel,
+  ChatMessage,
+  GROUP_CHANNEL_ID,
+  getDmChannelId,
+  subscribeToChatChannels,
+  subscribeToChannelMessages,
+  toSafeSlug,
+} from './firebase';
+import {
+  ChatModal,
+  ActiveChatTarget,
+} from './components/ChatModal';
 
 type DifficultyLevel = 'easy' | 'medium' | 'hard';
 
@@ -632,6 +646,13 @@ function QuizApp() {
   const [showLeaderboardModal, setShowLeaderboardModal] = useState(false);
   const [showChatModal, setShowChatModal] = useState(false);
   const [chatTarget, setChatTarget] = useState<ActiveChatTarget | null>(null);
+  const [activeChatChannelId, setActiveChatChannelId] = useState<string | null>(null);
+  const [chatChannels, setChatChannels] = useState<ChatChannel[]>([]);
+  const [messagesByChannel, setMessagesByChannel] = useState<Record<string, ChatMessage[]>>({});
+  const [loadingByChannel, setLoadingByChannel] = useState<Record<string, boolean>>({});
+  const [lastReadMap, setLastReadMap] = useState<Record<string, number>>({});
+  const [localCreatedDms, setLocalCreatedDms] = useState<Record<string, string>>({});
+  const channelUnsubsRef = useRef<Map<string, () => void>>(new Map());
   const [selectedStudentHistoryName, setSelectedStudentHistoryName] = useState<string | null>(null);
   const isAdminViewer = Boolean(user && normalizeVietnameseName(user.name) === 'do quy vuong');
   const [chosenDifficulty, setChosenDifficulty] = useState<{ label: string; value: number }>({ label: 'Dễ', value: 0 });
@@ -745,6 +766,7 @@ function QuizApp() {
     setShowLeaderboardModal(false);
     setShowChatModal(false);
     setChatTarget(null);
+    setActiveChatChannelId(null);
     setSelectedStudentHistoryName(null);
     setShowExitConfirm(false);
     setShowNameSuggestions(false);
@@ -753,7 +775,280 @@ function QuizApp() {
     setInputName('');
   };
 
-  const openGroupChat = () => {
+  const mySlug = useMemo(() => (user ? toSafeSlug(user.name) : ''), [user]);
+
+  // Load persisted last-read timestamps for this user
+  useEffect(() => {
+    if (!mySlug) {
+      setLastReadMap({});
+      return;
+    }
+    const storageKey = `on-tap-lop-8-chat-read-${mySlug}`;
+    try {
+      const raw = window.localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          setLastReadMap(parsed as Record<string, number>);
+          return;
+        }
+      }
+    } catch {
+      // Ignore parse errors
+    }
+    const seeded: Record<string, number> = { __init: Date.now() };
+    setLastReadMap(seeded);
+    try {
+      window.localStorage.setItem(storageKey, JSON.stringify(seeded));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [mySlug]);
+
+  const markChannelRead = useCallback(
+    (channelId: string, latestMessageMs?: number) => {
+      if (!mySlug || !channelId) return;
+      const nextTs = Math.max(Date.now(), latestMessageMs || 0);
+      setLastReadMap((prev) => {
+        if ((prev[channelId] || 0) >= nextTs) return prev;
+        const updated = { ...prev, [channelId]: nextTs };
+        try {
+          window.localStorage.setItem(`on-tap-lop-8-chat-read-${mySlug}`, JSON.stringify(updated));
+        } catch {
+          // Ignore storage errors
+        }
+        return updated;
+      });
+    },
+    [mySlug]
+  );
+
+  // Load persisted locally opened DM partners for this user
+  useEffect(() => {
+    if (!mySlug) {
+      setLocalCreatedDms({});
+      return;
+    }
+    const storageKey = `on-tap-lop-8-created-dms-${mySlug}`;
+    try {
+      const raw = window.localStorage.getItem(storageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          setLocalCreatedDms(parsed as Record<string, string>);
+          return;
+        }
+      }
+    } catch {
+      // Ignore parse errors
+    }
+    setLocalCreatedDms({});
+  }, [mySlug]);
+
+  const recordCreatedDm = useCallback(
+    (recipientName: string) => {
+      if (!mySlug) return;
+      const clean = recipientName.trim();
+      const slug = toSafeSlug(clean);
+      if (!clean || !slug || slug === mySlug) return;
+      setLocalCreatedDms((prev) => {
+        if (prev[slug] === clean) return prev;
+        const updated = { ...prev, [slug]: clean };
+        try {
+          window.localStorage.setItem(
+            `on-tap-lop-8-created-dms-${mySlug}`,
+            JSON.stringify(updated)
+          );
+        } catch {
+          // Ignore storage errors
+        }
+        return updated;
+      });
+    },
+    [mySlug]
+  );
+
+  // Subscribe to all chat channels while logged in
+  useEffect(() => {
+    if (!mySlug) {
+      setChatChannels([]);
+      return;
+    }
+    const unsub = subscribeToChatChannels(
+      (list) => setChatChannels(list),
+      () => {
+        // Keep previous state on transient error
+      }
+    );
+    return () => unsub();
+  }, [mySlug]);
+
+  const groupChannel = useMemo(
+    () => chatChannels.find((ch) => ch.channelId === GROUP_CHANNEL_ID) || null,
+    [chatChannels]
+  );
+
+  const myDmChannels = useMemo(
+    () =>
+      chatChannels
+        .filter((ch) => ch.channelType === 'dm' && ch.participants.includes(mySlug))
+        .sort((a, b) => b.lastMessageAtMs - a.lastMessageAtMs),
+    [chatChannels, mySlug]
+  );
+
+  const getDmPartnerName = useCallback(
+    (ch: ChatChannel) => {
+      const idx = ch.participants.findIndex((p) => p !== mySlug);
+      if (idx >= 0 && ch.participantNames[idx]) return ch.participantNames[idx];
+      return ch.participantNames[0] || ch.lastSenderName || 'Học sinh';
+    },
+    [mySlug]
+  );
+
+  const desiredChannelIdsKey = useMemo(() => {
+    if (!mySlug) return '';
+    const ids = new Set<string>([GROUP_CHANNEL_ID]);
+    for (const ch of myDmChannels) {
+      ids.add(ch.channelId);
+    }
+    if (activeChatChannelId) {
+      ids.add(activeChatChannelId);
+    }
+    return Array.from(ids).sort().join('|');
+  }, [mySlug, myDmChannels, activeChatChannelId]);
+
+  // Maintain persistent realtime message subscriptions per active/relevant channel
+  useEffect(() => {
+    const map = channelUnsubsRef.current;
+    if (!desiredChannelIdsKey) {
+      map.forEach((unsub) => unsub());
+      map.clear();
+      setMessagesByChannel({});
+      setLoadingByChannel({});
+      return;
+    }
+
+    const desiredSet = new Set(desiredChannelIdsKey.split('|'));
+
+    // Unsubscribe removed channels
+    for (const [id, unsub] of Array.from(map.entries())) {
+      if (!desiredSet.has(id)) {
+        unsub();
+        map.delete(id);
+      }
+    }
+
+    // Subscribe new channels
+    desiredSet.forEach((channelId) => {
+      if (map.has(channelId)) return;
+      setLoadingByChannel((prev) => ({ ...prev, [channelId]: true }));
+      const unsub = subscribeToChannelMessages(
+        channelId,
+        (msgs) => {
+          setMessagesByChannel((prev) => ({ ...prev, [channelId]: msgs }));
+          setLoadingByChannel((prev) => ({ ...prev, [channelId]: false }));
+        },
+        () => {
+          setLoadingByChannel((prev) => ({ ...prev, [channelId]: false }));
+        }
+      );
+      map.set(channelId, unsub);
+    });
+  }, [desiredChannelIdsKey]);
+
+  // Clean up all channel subscriptions on unmount
+  useEffect(() => {
+    const map = channelUnsubsRef.current;
+    return () => {
+      map.forEach((unsub) => unsub());
+      map.clear();
+    };
+  }, []);
+
+  // Compute exact unread message counts per channel and total
+  const unreadByChannel = useMemo(() => {
+    const counts: Record<string, number> = {};
+    if (!mySlug) return counts;
+    const baselineMs = lastReadMap.__init || 0;
+    const ids = [GROUP_CHANNEL_ID, ...myDmChannels.map((c) => c.channelId)];
+    for (const id of ids) {
+      if (showChatModal && activeChatChannelId === id) {
+        counts[id] = 0;
+        continue;
+      }
+      const cutoff = Math.max(lastReadMap[id] || 0, baselineMs);
+      const msgs = messagesByChannel[id] || [];
+      let n = 0;
+      for (const m of msgs) {
+        if (!m.isRecalled && m.senderSlug !== mySlug && m.createdAtMs > cutoff) {
+          n += 1;
+        }
+      }
+      counts[id] = n;
+    }
+    return counts;
+  }, [mySlug, myDmChannels, messagesByChannel, lastReadMap, showChatModal, activeChatChannelId]);
+
+  const totalUnreadCount = useMemo(() => {
+    let sum = unreadByChannel[GROUP_CHANNEL_ID] || 0;
+    for (const ch of myDmChannels) {
+      sum += unreadByChannel[ch.channelId] || 0;
+    }
+    return sum;
+  }, [unreadByChannel, myDmChannels]);
+
+  const allDmEntries = useMemo(() => {
+    if (!mySlug) return [] as Array<{
+      channelId: string;
+      partnerName: string;
+      partnerSlug: string;
+      lastMessageText: string;
+      lastMessageAtMs: number;
+    }>;
+
+    const byChannelId = new Map<
+      string,
+      {
+        channelId: string;
+        partnerName: string;
+        partnerSlug: string;
+        lastMessageText: string;
+        lastMessageAtMs: number;
+      }
+    >();
+
+    for (const ch of myDmChannels) {
+      const partnerName = getDmPartnerName(ch);
+      const partnerSlug = toSafeSlug(partnerName);
+      byChannelId.set(ch.channelId, {
+        channelId: ch.channelId,
+        partnerName,
+        partnerSlug,
+        lastMessageText: ch.lastMessageText || '',
+        lastMessageAtMs: ch.lastMessageAtMs || 0,
+      });
+    }
+
+    for (const [partnerSlug, partnerName] of Object.entries(localCreatedDms)) {
+      if (partnerSlug === mySlug) continue;
+      const channelId = getDmChannelId(user?.name || '', partnerName);
+      if (!byChannelId.has(channelId)) {
+        byChannelId.set(channelId, {
+          channelId,
+          partnerName,
+          partnerSlug,
+          lastMessageText: '',
+          lastMessageAtMs: 0,
+        });
+      }
+    }
+
+    return Array.from(byChannelId.values()).sort(
+      (a, b) => b.lastMessageAtMs - a.lastMessageAtMs || a.partnerName.localeCompare(b.partnerName, 'vi')
+    );
+  }, [mySlug, user?.name, myDmChannels, localCreatedDms, getDmPartnerName]);
+
+  const handleHeaderChatClick = () => {
     setChatTarget({ type: 'group' });
     setShowChatModal(true);
   };
@@ -1111,12 +1406,28 @@ function QuizApp() {
 
             <button
               type="button"
-              onClick={openGroupChat}
-              aria-label="Nhóm chat lớp"
-              title="Nhóm chat lớp"
-              className="w-9 h-9 pencil-btn pencil-btn-secondary flex items-center justify-center cursor-pointer"
+              onClick={handleHeaderChatClick}
+              aria-label="Đoạn chat"
+              title="Đoạn chat"
+              className={`relative w-9 h-9 pencil-btn flex items-center justify-center cursor-pointer ${
+                showChatModal ? 'pencil-btn-primary' : 'pencil-btn-secondary'
+              }`}
             >
               <MessageCircle className="w-4 h-4" />
+              <AnimatePresence>
+                {totalUnreadCount > 0 && (
+                  <motion.span
+                    key={`total-badge-${totalUnreadCount}`}
+                    initial={{ scale: 0.4, opacity: 0 }}
+                    animate={{ scale: 1, opacity: 1 }}
+                    exit={{ scale: 0.4, opacity: 0 }}
+                    transition={{ type: 'spring', stiffness: 520, damping: 24 }}
+                    className="absolute -top-1.5 -right-1.5 min-w-[19px] h-[19px] px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center shadow-md tabular-nums pointer-events-none"
+                  >
+                    {totalUnreadCount > 99 ? '99+' : totalUnreadCount}
+                  </motion.span>
+                )}
+              </AnimatePresence>
             </button>
 
             <button
@@ -1646,13 +1957,21 @@ function QuizApp() {
           )}
         </AnimatePresence>
 
-        {/* Group & Private Chat Modal */}
+        {/* Unified Split-Pane Group & Private Chat Modal */}
         <AnimatePresence>
           {showChatModal && (
             <ChatModal
               key="chat-modal"
               currentUserName={user.name}
               initialTarget={chatTarget}
+              groupChannel={groupChannel}
+              dmEntries={allDmEntries}
+              messagesByChannel={messagesByChannel}
+              loadingByChannel={loadingByChannel}
+              unreadByChannel={unreadByChannel}
+              onMarkChannelRead={markChannelRead}
+              onActiveChannelChange={setActiveChatChannelId}
+              onDmOpened={recordCreatedDm}
               onClose={() => setShowChatModal(false)}
             />
           )}
