@@ -1,0 +1,6 @@
+{
+  "name": "Ôn Tập HK1 Lớp 8 - Lịch Sử, Địa Lí & GDCD",
+  "description": "Ứng dụng ôn tập trắc nghiệm và trọng tâm kiến thức học kỳ 1 lớp 8 các môn Lịch Sử, Địa Lí và Giáo Dục Công Dân.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

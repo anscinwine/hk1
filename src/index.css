@@ -1,0 +1,226 @@
+@import "tailwindcss";
+
+:root {
+  --bg-page: #0f1115;
+  --bg-surface: #171b22;
+  --bg-muted: #1e242e;
+  --bg-subtle: #13171e;
+  --text-main: #f3f5f8;
+  --text-muted: #9ca6b8;
+  --border-main: #2f3847;
+  --border-subtle: #242b37;
+  --accent-bg: #f3f5f8;
+  --accent-text: #0f1115;
+  --track-bg: #2a313f;
+  --hover-bg: #252c38;
+  --ok-bg: rgba(34, 197, 94, 0.14);
+  --ok-text: #4ade80;
+  --err-bg: rgba(239, 68, 68, 0.14);
+  --err-text: #f87171;
+  --shadow-card: 0 8px 28px rgba(0, 0, 0, 0.32);
+  --shadow-btn: 0 2px 8px rgba(0, 0, 0, 0.26);
+  --backdrop: rgba(0, 0, 0, 0.65);
+}
+
+.theme-light {
+  --bg-page: #f4f6f9;
+  --bg-surface: #ffffff;
+  --bg-muted: #eef2f6;
+  --bg-subtle: #f8fafc;
+  --text-main: #111827;
+  --text-muted: #526071;
+  --border-main: #d5dce6;
+  --border-subtle: #e5e9f0;
+  --accent-bg: #111827;
+  --accent-text: #ffffff;
+  --track-bg: #d8dee9;
+  --hover-bg: #f1f5f9;
+  --ok-bg: rgba(22, 163, 74, 0.11);
+  --ok-text: #15803d;
+  --err-bg: rgba(220, 38, 38, 0.1);
+  --err-text: #b91c1c;
+  --shadow-card: 0 8px 28px rgba(15, 23, 42, 0.06);
+  --shadow-btn: 0 2px 8px rgba(15, 23, 42, 0.08);
+  --backdrop: rgba(15, 23, 42, 0.45);
+}
+
+@layer base {
+  body {
+    font-family: "Be Vietnam Pro", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 1rem;
+    line-height: 1.55;
+    background-color: var(--bg-page);
+    color: var(--text-main);
+    transition: background-color 0.2s ease, color 0.2s ease;
+  }
+}
+
+.theme-shell {
+  background-color: var(--bg-page);
+  color: var(--text-main);
+}
+
+.theme-backdrop {
+  background-color: var(--backdrop);
+}
+
+.pencil-box {
+  border: 1px solid var(--border-main);
+  border-radius: 16px;
+  box-shadow: var(--shadow-card);
+  background-color: var(--bg-surface);
+  color: var(--text-main);
+}
+
+.pencil-box-muted {
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  background-color: var(--bg-muted);
+  color: var(--text-main);
+}
+
+.surface-subtle {
+  background-color: var(--bg-subtle);
+  color: var(--text-main);
+}
+
+.surface-header {
+  background-color: var(--bg-muted);
+  color: var(--text-main);
+  border-color: var(--border-main);
+}
+
+.surface-table {
+  border: 1px solid var(--border-main);
+  border-radius: 14px;
+  background-color: var(--bg-surface);
+  overflow: hidden;
+}
+
+.surface-thead {
+  background-color: var(--bg-muted);
+  color: var(--text-main);
+}
+
+.surface-row {
+  background-color: var(--bg-surface);
+  color: var(--text-main);
+}
+
+.surface-row-alt {
+  background-color: var(--bg-subtle);
+  color: var(--text-main);
+}
+
+.surface-hover:hover {
+  background-color: var(--hover-bg);
+}
+
+.track-bg {
+  background-color: var(--track-bg);
+}
+
+.badge-accent {
+  background-color: var(--accent-bg);
+  color: var(--accent-text);
+}
+
+.status-ok {
+  background-color: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.status-err {
+  background-color: var(--err-bg);
+  color: var(--err-text);
+}
+
+.text-ok {
+  color: var(--ok-text);
+}
+
+.text-err {
+  color: var(--err-text);
+}
+
+.pencil-btn {
+  border: 1px solid var(--border-main);
+  border-radius: 12px;
+  box-shadow: var(--shadow-btn);
+  transition: transform 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease, opacity 0.14s ease;
+}
+
+.pencil-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+}
+
+.pencil-btn:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.pencil-btn-primary {
+  background-color: var(--accent-bg);
+  color: var(--accent-text);
+  border-color: var(--accent-bg);
+}
+
+.pencil-btn-secondary {
+  background-color: var(--bg-surface);
+  color: var(--text-main);
+  border-color: var(--border-main);
+}
+
+.pencil-btn-secondary:hover:not(:disabled) {
+  background-color: var(--hover-bg);
+}
+
+.pencil-input {
+  border: 1.5px solid var(--border-main);
+  border-radius: 14px;
+  background-color: var(--bg-surface);
+  color: var(--text-main);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.pencil-input:focus {
+  border-color: var(--accent-bg);
+  box-shadow: 0 0 0 3px var(--border-subtle);
+}
+
+.pencil-input::placeholder {
+  color: var(--text-muted);
+}
+
+.pencil-divider {
+  border-color: var(--border-main);
+}
+
+.pencil-divider-subtle {
+  border-color: var(--border-subtle);
+}
+
+.pencil-text-muted {
+  color: var(--text-muted);
+}
+
+.difficulty-thumb-orb {
+  transition:
+    left 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.16s cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 0.12s ease;
+}
+
+.difficulty-thumb-orb.is-dragging {
+  transition:
+    transform 0.12s ease,
+    background-color 0.08s ease;
+}
+
+.difficulty-fill-bar {
+  transition: width 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.difficulty-fill-bar.is-dragging {
+  transition: none;
+}

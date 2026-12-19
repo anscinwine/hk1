@@ -1,0 +1,239 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable static helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSlug(s) {
+      return s is string && s.size() >= 1 && s.size() <= 60 && s.matches('^[a-z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Validation blueprint for LeaderboardEntry (synchronized with firebase-blueprint.json)
+    function isValidLeaderboardEntry(data) {
+      return (
+        data.keys().hasAll(['subjectId', 'subjectName', 'score', 'total', 'date', 'timeSpentSeconds', 'userName', 'createdAt']) &&
+        data.keys().hasOnly(['subjectId', 'subjectName', 'score', 'total', 'date', 'timeSpentSeconds', 'userName', 'difficultyLabel', 'difficultyValue', 'createdAt']) &&
+        data.subjectId is string &&
+        data.subjectId.size() <= 20 &&
+        data.subjectId.matches('^(lich-su|dia-li|gdcd|tin-hoc|khtn|vat-li|hoa-hoc|sinh-hoc)$') &&
+        data.subjectName is string &&
+        data.subjectName.size() >= 1 &&
+        data.subjectName.size() <= 100 &&
+        data.score is int &&
+        data.total is int &&
+        (
+          (data.subjectId == 'lich-su' && data.subjectName == 'Lịch Sử 8' && data.total == 17) ||
+          (data.subjectId == 'dia-li' && data.subjectName == 'Địa Lí 8' && data.total == 17) ||
+          (data.subjectId == 'gdcd' && data.subjectName == 'Giáo Dục Công Dân 8' && data.total == 34) ||
+          (data.subjectId == 'tin-hoc' && data.subjectName == 'Tin Học 8' && data.total == 57) ||
+          (data.subjectId == 'khtn' && data.subjectName == 'Khoa Học Tự Nhiên 8' && data.total == 69) ||
+          (data.subjectId == 'vat-li' && data.subjectName == 'Vật Lí 8' && data.total == 15) ||
+          (data.subjectId == 'hoa-hoc' && data.subjectName == 'Hóa Học 8' && data.total == 42) ||
+          (data.subjectId == 'sinh-hoc' && data.subjectName == 'Sinh Học 8' && data.total == 12)
+        ) &&
+        data.score >= 0 &&
+        data.score <= data.total &&
+        data.date is string &&
+        data.date.size() >= 1 &&
+        data.date.size() <= 30 &&
+        data.timeSpentSeconds is int &&
+        data.timeSpentSeconds >= 0 &&
+        data.timeSpentSeconds <= 3600 &&
+        data.userName is string &&
+        data.userName.size() >= 1 &&
+        data.userName.size() <= 80 &&
+        (!data.keys().hasAny(['difficultyLabel']) || (data.difficultyLabel is string && data.difficultyLabel.size() <= 20)) &&
+        (!data.keys().hasAny(['difficultyValue']) || (data.difficultyValue is int && data.difficultyValue >= 0 && data.difficultyValue <= 100)) &&
+        data.createdAt == request.time
+      );
+    }
+
+    // Validation blueprint for ChatChannel
+    function isValidChatChannel(data, channelId) {
+      return (
+        data.keys().hasAll(['channelId', 'channelType', 'participants', 'participantNames', 'lastMessageText', 'lastSenderName', 'lastMessageAt', 'lastMessageAtMs']) &&
+        data.keys().hasOnly(['channelId', 'channelType', 'participants', 'participantNames', 'lastMessageText', 'lastSenderName', 'lastMessageAt', 'lastMessageAtMs']) &&
+        data.channelId is string &&
+        data.channelId == channelId &&
+        isValidId(data.channelId) &&
+        data.channelType is string &&
+        data.channelType.size() <= 10 &&
+        data.channelType in ['group', 'dm'] &&
+        data.participants is list &&
+        data.participants.size() >= 1 &&
+        data.participants.size() <= 2 &&
+        data.participants[0] is string &&
+        data.participants[0].size() <= 60 &&
+        (data.participants.size() == 1 || (data.participants[1] is string && data.participants[1].size() <= 60)) &&
+        data.participantNames is list &&
+        data.participantNames.size() >= 1 &&
+        data.participantNames.size() <= 2 &&
+        data.participantNames[0] is string &&
+        data.participantNames[0].size() <= 80 &&
+        (data.participantNames.size() == 1 || (data.participantNames[1] is string && data.participantNames[1].size() <= 80)) &&
+        data.lastMessageText is string &&
+        data.lastMessageText.size() <= 200 &&
+        data.lastSenderName is string &&
+        data.lastSenderName.size() >= 1 &&
+        data.lastSenderName.size() <= 80 &&
+        data.lastMessageAt == request.time &&
+        data.lastMessageAtMs is int &&
+        data.lastMessageAtMs >= 0
+      );
+    }
+
+    // Validation blueprint for ChatMessage
+    function isValidChatMessage(data, channelId) {
+      return (
+        data.keys().hasAll(['channelId', 'channelType', 'senderName', 'senderSlug', 'recipientName', 'recipientSlug', 'text', 'isRecalled', 'createdAt', 'createdAtMs']) &&
+        data.keys().hasOnly(['channelId', 'channelType', 'senderName', 'senderSlug', 'recipientName', 'recipientSlug', 'text', 'isRecalled', 'createdAt', 'createdAtMs', 'recalledAt', 'recalledBy']) &&
+        data.channelId is string &&
+        data.channelId == channelId &&
+        isValidId(data.channelId) &&
+        data.channelType is string &&
+        data.channelType.size() <= 10 &&
+        data.channelType in ['group', 'dm'] &&
+        data.senderName is string &&
+        data.senderName.size() >= 1 &&
+        data.senderName.size() <= 80 &&
+        isValidSlug(data.senderSlug) &&
+        data.recipientName is string &&
+        data.recipientName.size() <= 80 &&
+        data.recipientSlug is string &&
+        data.recipientSlug.size() <= 60 &&
+        data.text is string &&
+        data.text.size() <= 1000 &&
+        data.isRecalled is bool &&
+        data.createdAtMs is int &&
+        data.createdAtMs >= 0 &&
+        (!data.keys().hasAny(['recalledBy']) || (data.recalledBy is string && data.recalledBy.size() >= 1 && data.recalledBy.size() <= 80))
+      );
+    }
+
+    // Validation blueprint for RecalledMessage archive
+    function isValidRecalledMessage(data) {
+      return (
+        data.keys().hasAll(['originalMessageId', 'channelId', 'channelType', 'senderName', 'senderSlug', 'recipientName', 'recipientSlug', 'originalText', 'recalledBy', 'recalledBySlug', 'originalCreatedAtMs', 'recalledAt', 'recalledAtMs']) &&
+        data.keys().hasOnly(['originalMessageId', 'channelId', 'channelType', 'senderName', 'senderSlug', 'recipientName', 'recipientSlug', 'originalText', 'recalledBy', 'recalledBySlug', 'originalCreatedAtMs', 'recalledAt', 'recalledAtMs']) &&
+        isValidId(data.originalMessageId) &&
+        isValidId(data.channelId) &&
+        data.channelType is string &&
+        data.channelType.size() <= 10 &&
+        data.channelType in ['group', 'dm'] &&
+        data.senderName is string &&
+        data.senderName.size() >= 1 &&
+        data.senderName.size() <= 80 &&
+        isValidSlug(data.senderSlug) &&
+        data.recipientName is string &&
+        data.recipientName.size() <= 80 &&
+        data.recipientSlug is string &&
+        data.recipientSlug.size() <= 60 &&
+        data.originalText is string &&
+        data.originalText.size() >= 1 &&
+        data.originalText.size() <= 1000 &&
+        data.recalledBy is string &&
+        data.recalledBy.size() >= 1 &&
+        data.recalledBy.size() <= 80 &&
+        isValidSlug(data.recalledBySlug) &&
+        data.originalCreatedAtMs is int &&
+        data.originalCreatedAtMs >= 0 &&
+        data.recalledAt == request.time &&
+        data.recalledAtMs is int &&
+        data.recalledAtMs >= 0
+      );
+    }
+
+    // Public leaderboard of immutable quiz results
+    match /leaderboard/{entryId} {
+      allow get: if isValidId(entryId);
+      allow list: if (
+        resource.data.subjectId in ['lich-su', 'dia-li', 'gdcd', 'tin-hoc', 'khtn', 'vat-li', 'hoa-hoc', 'sinh-hoc'] &&
+        request.query.limit <= 50
+      );
+      allow create: if isValidId(entryId) && isValidLeaderboardEntry(incoming());
+      allow update, delete: if false;
+    }
+
+    // Group & DM channels
+    match /chat_channels/{channelId} {
+      allow get: if isValidId(channelId);
+      allow list: if (
+        resource.data.channelType in ['group', 'dm'] &&
+        request.query.limit <= 100
+      );
+      allow create: if isValidId(channelId) && isValidChatChannel(incoming(), channelId);
+      allow update: if (
+        isValidId(channelId) &&
+        isValidChatChannel(incoming(), channelId) &&
+        incoming().channelId == existing().channelId &&
+        incoming().channelType == existing().channelType &&
+        incoming().participants == existing().participants &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['participantNames', 'lastMessageText', 'lastSenderName', 'lastMessageAt', 'lastMessageAtMs'])
+      );
+      allow delete: if false;
+
+      // Messages inside each channel
+      match /messages/{messageId} {
+        allow get: if isValidId(channelId) && isValidId(messageId);
+        allow list: if isValidId(channelId) && request.query.limit <= 100;
+        allow create: if (
+          isValidId(channelId) &&
+          isValidId(messageId) &&
+          isValidChatMessage(incoming(), channelId) &&
+          incoming().isRecalled == false &&
+          incoming().text.size() >= 1 &&
+          incoming().createdAt == request.time &&
+          !incoming().keys().hasAny(['recalledAt', 'recalledBy']) &&
+          existsAfter(/databases/$(database)/documents/chat_channels/$(channelId))
+        );
+        allow update: if (
+          isValidId(channelId) &&
+          isValidId(messageId) &&
+          isValidChatMessage(incoming(), channelId) &&
+          existing().isRecalled == false &&
+          incoming().isRecalled == true &&
+          incoming().text == '' &&
+          incoming().recalledAt == request.time &&
+          incoming().keys().hasAny(['recalledBy']) &&
+          incoming().channelId == existing().channelId &&
+          incoming().channelType == existing().channelType &&
+          incoming().senderName == existing().senderName &&
+          incoming().senderSlug == existing().senderSlug &&
+          incoming().recipientName == existing().recipientName &&
+          incoming().recipientSlug == existing().recipientSlug &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().createdAtMs == existing().createdAtMs &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['isRecalled', 'text', 'recalledAt', 'recalledBy'])
+        );
+        allow delete: if false;
+      }
+    }
+
+    // Separate archive collection for recalled messages
+    match /recalled_messages/{recallId} {
+      allow get: if isValidId(recallId);
+      allow list: if request.query.limit <= 100;
+      allow create: if (
+        isValidId(recallId) &&
+        isValidRecalledMessage(incoming()) &&
+        getAfter(/databases/$(database)/documents/chat_channels/$(incoming().channelId)/messages/$(incoming().originalMessageId)).data.isRecalled == true
+      );
+      allow update, delete: if false;
+    }
+  }
+}
