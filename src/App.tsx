@@ -61,7 +61,7 @@ import {
 
 type DifficultyLevel = 'easy' | 'medium' | 'hard';
 
-const isLockedHardSubject = (_subjectId: SubjectData['id']) => true;
+const isLockedHardSubject = (_subjectId: SubjectData['id']) => false;
 type ThemeMode = 'dark' | 'light';
 
 function lerpColor(a: [number, number, number], b: [number, number, number], t: number): string {
@@ -658,9 +658,9 @@ function QuizApp() {
   const channelUnsubsRef = useRef<Map<string, () => void>>(new Map());
   const [selectedStudentHistoryName, setSelectedStudentHistoryName] = useState<string | null>(null);
   const isAdminViewer = Boolean(user && normalizeVietnameseName(user.name) === 'do quy vuong');
-  const [chosenDifficulty, setChosenDifficulty] = useState<{ label: string; value: number }>({ label: 'Dễ', value: 0 });
+  const [chosenDifficulty, setChosenDifficulty] = useState<{ label: string; value: number }>({ label: 'Khó', value: 100 });
   const [showExitConfirm, setShowExitConfirm] = useState(false);
-  const [difficultyValue, setDifficultyValue] = useState<number>(0);
+  const [difficultyValue, setDifficultyValue] = useState<number>(100);
   const [isDraggingSlider, setIsDraggingSlider] = useState(false);
   const [difficultyLockAlert, setDifficultyLockAlert] = useState(false);
   const [difficultyLockShake, setDifficultyLockShake] = useState(0);
@@ -1117,7 +1117,7 @@ function QuizApp() {
 
   const handleSelectSubject = (subject: SubjectData) => {
     setSelectedSubject(subject);
-    setDifficultyValue(0);
+    setDifficultyValue(100);
     setDifficultyLockAlert(false);
     setShowKnowledgeModal(true);
   };
@@ -2227,6 +2227,131 @@ function QuizApp() {
                 >
                   Làm lại
                 </button>
+              </div>
+            </div>
+
+            {/* Review answers detail */}
+            <div className="pencil-box p-6 sm:p-7 space-y-5">
+              <h3 className="font-bold text-xl border-b pencil-divider-subtle pb-3">
+                Chi tiết đáp án & giải thích
+              </h3>
+
+              <div className="space-y-4">
+                {(isPreviewResult ? selectedSubject.questions : currentQuestions).map((q, qIdx) => {
+                  let isCorrect = isPreviewResult;
+                  if (!isPreviewResult) {
+                    if (q.type === 'multiple-choice') {
+                      isCorrect = userAnswers[q.id] === q.correctAnswer;
+                    } else if (q.type === 'true-false' && q.subQuestions) {
+                      const subAns = userAnswers[q.id] || {};
+                      isCorrect = q.subQuestions.every((sq) => subAns[sq.id] === sq.correct);
+                    }
+                  }
+
+                  return (
+                    <div key={q.id} className="pencil-box-muted p-4 sm:p-5 space-y-3">
+                      <div className="flex items-start justify-between gap-4">
+                        <div className="flex items-start gap-3">
+                          <span className="w-8 h-8 font-bold flex items-center justify-center rounded-lg text-sm shrink-0 badge-accent">
+                            {qIdx + 1}
+                          </span>
+                          <h4 className="font-semibold text-base leading-snug pt-0.5">{q.question}</h4>
+                        </div>
+                        <div className="shrink-0">
+                          {isCorrect ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold status-ok">
+                              <CheckCircle2 className="w-3.5 h-3.5" /> Đúng
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold status-err">
+                              Chưa đúng
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {q.context && (
+                        <div className="pl-11 text-sm pencil-text-muted italic">{q.context}</div>
+                      )}
+                      {q.tableData && (
+                        <div className="pl-0 sm:pl-11">
+                          <QuestionTableView tableData={q.tableData} />
+                        </div>
+                      )}
+                      {q.barChartData && (
+                        <div className="pl-0 sm:pl-11">
+                          <QuestionBarChartView chartData={q.barChartData} />
+                        </div>
+                      )}
+                      {q.diagramType === 'liquid-vessels' && (
+                        <div className="pl-0 sm:pl-11">
+                          <LiquidVesselsDiagram />
+                        </div>
+                      )}
+
+                      {q.type === 'multiple-choice' && q.options && (
+                        <div className="pl-11 space-y-1.5 text-sm sm:text-base">
+                          {q.options.map((opt, oIdx) => {
+                            const isUserPick = !isPreviewResult && userAnswers[q.id] === oIdx;
+                            const isRightPick = q.correctAnswer === oIdx;
+                            let style = 'pencil-text-muted';
+                            if (isRightPick) style = 'font-semibold text-ok';
+                            else if (isUserPick) style = 'italic text-err';
+
+                            return (
+                              <div key={oIdx} className={`flex items-center gap-2 ${style}`}>
+                                <span>{String.fromCharCode(65 + oIdx)}.</span>
+                                <span>{opt}</span>
+                                {isRightPick && (
+                                  <span className="text-xs font-semibold">(Đáp án đúng)</span>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {q.type === 'true-false' && q.subQuestions && (
+                        <div className="pl-11 space-y-2">
+                          {q.subQuestions.map((sq) => {
+                            const userSub = isPreviewResult
+                              ? sq.correct
+                              : userAnswers[q.id]?.[sq.id];
+                            return (
+                              <div key={sq.id} className="text-sm sm:text-base surface-table p-3 space-y-1">
+                                <p className="font-semibold">{sq.text}</p>
+                                <p className="pencil-text-muted">
+                                  {!isPreviewResult && (
+                                    <>
+                                      Bạn chọn:{' '}
+                                      <strong>
+                                        {userSub === undefined
+                                          ? 'Chưa chọn'
+                                          : userSub
+                                            ? 'Đúng'
+                                            : 'Sai'}
+                                      </strong>{' '}
+                                      |{' '}
+                                    </>
+                                  )}
+                                  Đáp án chuẩn:{' '}
+                                  <strong className="text-ok">{sq.correct ? 'Đúng' : 'Sai'}</strong>
+                                </p>
+                                <p className="text-xs sm:text-sm pencil-text-muted italic mt-1">
+                                  {sq.explanation}
+                                </p>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <div className="pl-11 pt-2 border-t pencil-divider-subtle text-sm pencil-text-muted">
+                        <strong className="opacity-100">Giải thích:</strong> {q.explanation}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
 
