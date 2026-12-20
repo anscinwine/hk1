@@ -67,14 +67,150 @@
         "createdAt"
       ]
     },
+    "StudentProfile": {
+      "title": "StudentProfile",
+      "description": "Per-student profile document grouping all study/quiz records under /students/{studentSlug}.",
+      "type": "object",
+      "properties": {
+        "studentSlug": {
+          "type": "string",
+          "description": "Normalized slug matching the document ID.",
+          "minLength": 1,
+          "maxLength": 60,
+          "pattern": "^[a-z0-9_\\-]+$"
+        },
+        "userName": {
+          "type": "string",
+          "description": "Display name of the student.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "totalAttempts": {
+          "type": "integer",
+          "description": "Total number of quiz attempts saved under this student."
+        },
+        "completedSubjects": {
+          "type": "array",
+          "description": "Unique list of subject display names completed by this student."
+        },
+        "completedCount": {
+          "type": "integer",
+          "description": "Count of unique subjects completed by this student."
+        },
+        "lastSubjectId": {
+          "type": "string",
+          "enum": ["lich-su", "dia-li", "gdcd", "tin-hoc", "khtn", "vat-li", "hoa-hoc", "sinh-hoc"],
+          "maxLength": 20,
+          "pattern": "^(lich-su|dia-li|gdcd|tin-hoc|khtn|vat-li|hoa-hoc|sinh-hoc)$"
+        },
+        "lastSubjectName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "lastScore": {
+          "type": "integer"
+        },
+        "lastTotal": {
+          "type": "integer"
+        },
+        "lastDate": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAtMs": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "studentSlug",
+        "userName",
+        "totalAttempts",
+        "lastSubjectId",
+        "lastSubjectName",
+        "lastScore",
+        "lastTotal",
+        "lastDate",
+        "updatedAt",
+        "updatedAtMs"
+      ]
+    },
+    "StudentAttempt": {
+      "title": "StudentAttempt",
+      "description": "A single quiz attempt stored under its student's /students/{studentSlug}/attempts subcollection.",
+      "type": "object",
+      "properties": {
+        "studentSlug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "pattern": "^[a-z0-9_\\-]+$"
+        },
+        "subjectId": {
+          "type": "string",
+          "enum": ["lich-su", "dia-li", "gdcd", "tin-hoc", "khtn", "vat-li", "hoa-hoc", "sinh-hoc"],
+          "maxLength": 20,
+          "pattern": "^(lich-su|dia-li|gdcd|tin-hoc|khtn|vat-li|hoa-hoc|sinh-hoc)$"
+        },
+        "subjectName": {
+          "type": "string",
+          "enum": ["Lịch Sử 8", "Địa Lí 8", "Giáo Dục Công Dân 8", "Tin Học 8", "Khoa Học Tự Nhiên 8", "Vật Lí 8", "Hóa Học 8", "Sinh Học 8"],
+          "maxLength": 100
+        },
+        "score": {
+          "type": "integer"
+        },
+        "total": {
+          "type": "integer"
+        },
+        "date": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "timeSpentSeconds": {
+          "type": "integer"
+        },
+        "userName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "difficultyLabel": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "difficultyValue": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "studentSlug",
+        "subjectId",
+        "subjectName",
+        "score",
+        "total",
+        "date",
+        "timeSpentSeconds",
+        "userName",
+        "createdAt"
+      ]
+    },
     "ChatChannel": {
       "title": "ChatChannel",
-      "description": "Metadata for either the class-wide group chat or a 1-on-1 direct message conversation.",
+      "description": "Metadata for the class-wide group chat, a 1-on-1 direct message conversation, or a private custom group chat for selected members.",
       "type": "object",
       "properties": {
         "channelId": {
           "type": "string",
-          "description": "Unique identifier of the channel (group_8a39 or dm_slug1__slug2).",
+          "description": "Unique identifier of the channel (group_8a39, dm_slug1__slug2, or grp_id).",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
@@ -82,16 +218,33 @@
         "channelType": {
           "type": "string",
           "description": "Type of chat channel.",
-          "enum": ["group", "dm"],
-          "maxLength": 10
+          "enum": ["group", "dm", "custom_group"],
+          "maxLength": 15
+        },
+        "groupName": {
+          "type": "string",
+          "description": "Display name for private custom group chats.",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "Display name of the creator of a private custom group chat.",
+          "maxLength": 80
+        },
+        "createdBySlug": {
+          "type": "string",
+          "description": "Normalized slug of the creator of a private custom group chat.",
+          "maxLength": 60,
+          "pattern": "^[a-z0-9_\\-]+$"
         },
         "participants": {
           "type": "array",
-          "description": "Normalized participant slugs (up to 2 for DM, ['all'] for group)."
+          "description": "Normalized participant slugs (['all'] for class group, 2 slugs for DM, 2..60 slugs for custom_group)."
         },
         "participantNames": {
           "type": "array",
-          "description": "Display names of participants (up to 2 for DM, ['Nhóm Lớp 8A3.9'] for group)."
+          "description": "Display names of participants corresponding to participants array."
         },
         "lastMessageText": {
           "type": "string",
@@ -127,7 +280,7 @@
     },
     "ChatMessage": {
       "title": "ChatMessage",
-      "description": "A single message in a group chat or 1-on-1 direct message channel.",
+      "description": "A single text or image message in a group chat, private custom group chat, or 1-on-1 direct message channel.",
       "type": "object",
       "properties": {
         "channelId": {
@@ -138,8 +291,8 @@
         },
         "channelType": {
           "type": "string",
-          "enum": ["group", "dm"],
-          "maxLength": 10
+          "enum": ["group", "dm", "custom_group"],
+          "maxLength": 15
         },
         "senderName": {
           "type": "string",
@@ -163,6 +316,11 @@
         "text": {
           "type": "string",
           "maxLength": 1000
+        },
+        "imageData": {
+          "type": "string",
+          "description": "Optional compressed image data URL pasted or selected by the sender.",
+          "maxLength": 300000
         },
         "isRecalled": {
           "type": "boolean"
@@ -198,7 +356,7 @@
     },
     "RecalledMessage": {
       "title": "RecalledMessage",
-      "description": "Separate immutable archive of messages that were recalled by users.",
+      "description": "Separate immutable archive of messages (text and/or image) that were recalled by users.",
       "type": "object",
       "properties": {
         "originalMessageId": {
@@ -215,8 +373,8 @@
         },
         "channelType": {
           "type": "string",
-          "enum": ["group", "dm"],
-          "maxLength": 10
+          "enum": ["group", "dm", "custom_group"],
+          "maxLength": 15
         },
         "senderName": {
           "type": "string",
@@ -239,8 +397,12 @@
         },
         "originalText": {
           "type": "string",
-          "minLength": 1,
           "maxLength": 1000
+        },
+        "originalImageData": {
+          "type": "string",
+          "description": "Preserved compressed image data URL if the recalled message included an image.",
+          "maxLength": 300000
         },
         "recalledBy": {
           "type": "string",
@@ -282,21 +444,29 @@
     }
   },
   "firestore": {
+    "/students/{studentSlug}": {
+      "schema": { "$ref": "#/entities/StudentProfile" },
+      "description": "Per-student profile document grouping all quiz records for that student."
+    },
+    "/students/{studentSlug}/attempts/{attemptId}": {
+      "schema": { "$ref": "#/entities/StudentAttempt" },
+      "description": "All quiz attempts belonging to the student, keyed by readable subject and timestamp ID."
+    },
     "/leaderboard/{entryId}": {
       "schema": { "$ref": "#/entities/LeaderboardEntry" },
-      "description": "Public leaderboard of immutable Grade 8 HK1 quiz results."
+      "description": "Legacy flat leaderboard records retained for backward-compatible reads."
     },
     "/chat_channels/{channelId}": {
       "schema": { "$ref": "#/entities/ChatChannel" },
-      "description": "Group chat and direct message channel metadata."
+      "description": "Class group chat, private custom group chats, and 1-on-1 direct message channel metadata."
     },
     "/chat_channels/{channelId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
-      "description": "Messages inside a group chat or 1-on-1 direct message channel."
+      "description": "Messages (text and compressed images) inside any chat channel."
     },
     "/recalled_messages/{recallId}": {
       "schema": { "$ref": "#/entities/RecalledMessage" },
-      "description": "Separate Firestore collection preserving recalled message contents."
+      "description": "Separate Firestore collection preserving recalled message text and images."
     }
   }
 }

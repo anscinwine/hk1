@@ -15,6 +15,18 @@ service cloud.firestore {
       return s is string && s.size() >= 1 && s.size() <= 60 && s.matches('^[a-z0-9_\\-]+$');
     }
 
+    function isValidImageDataUrl(s) {
+      return s is string && s.size() <= 300000 && (
+        s == '' ||
+        (s.size() >= 30 && (
+          s[0:23] == 'data:image/jpeg;base64,' ||
+          s[0:22] == 'data:image/jpg;base64,' ||
+          s[0:22] == 'data:image/png;base64,' ||
+          s[0:23] == 'data:image/webp;base64,'
+        ))
+      );
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -23,11 +35,80 @@ service cloud.firestore {
       return resource.data;
     }
 
-    // Validation blueprint for LeaderboardEntry (synchronized with firebase-blueprint.json)
-    function isValidLeaderboardEntry(data) {
+    function isValidSubjectTuple(subjectId, subjectName, total) {
       return (
-        data.keys().hasAll(['subjectId', 'subjectName', 'score', 'total', 'date', 'timeSpentSeconds', 'userName', 'createdAt']) &&
-        data.keys().hasOnly(['subjectId', 'subjectName', 'score', 'total', 'date', 'timeSpentSeconds', 'userName', 'difficultyLabel', 'difficultyValue', 'createdAt']) &&
+        (subjectId == 'lich-su' && subjectName == 'Lịch Sử 8' && total == 17) ||
+        (subjectId == 'dia-li' && subjectName == 'Địa Lí 8' && total == 17) ||
+        (subjectId == 'gdcd' && subjectName == 'Giáo Dục Công Dân 8' && total == 34) ||
+        (subjectId == 'tin-hoc' && subjectName == 'Tin Học 8' && total == 57) ||
+        (subjectId == 'khtn' && subjectName == 'Khoa Học Tự Nhiên 8' && total == 69) ||
+        (subjectId == 'vat-li' && subjectName == 'Vật Lí 8' && total == 15) ||
+        (subjectId == 'hoa-hoc' && subjectName == 'Hóa Học 8' && total == 42) ||
+        (subjectId == 'sinh-hoc' && subjectName == 'Sinh Học 8' && total == 12)
+      );
+    }
+
+    function isValidCompletedSubjects(list) {
+      return (
+        list is list &&
+        list.size() <= 10 &&
+        (list.size() < 1 || (list[0] is string && list[0].size() >= 1 && list[0].size() <= 100)) &&
+        (list.size() < 2 || (list[1] is string && list[1].size() >= 1 && list[1].size() <= 100)) &&
+        (list.size() < 3 || (list[2] is string && list[2].size() >= 1 && list[2].size() <= 100)) &&
+        (list.size() < 4 || (list[3] is string && list[3].size() >= 1 && list[3].size() <= 100)) &&
+        (list.size() < 5 || (list[4] is string && list[4].size() >= 1 && list[4].size() <= 100)) &&
+        (list.size() < 6 || (list[5] is string && list[5].size() >= 1 && list[5].size() <= 100)) &&
+        (list.size() < 7 || (list[6] is string && list[6].size() >= 1 && list[6].size() <= 100)) &&
+        (list.size() < 8 || (list[7] is string && list[7].size() >= 1 && list[7].size() <= 100)) &&
+        (list.size() < 9 || (list[8] is string && list[8].size() >= 1 && list[8].size() <= 100)) &&
+        (list.size() < 10 || (list[9] is string && list[9].size() >= 1 && list[9].size() <= 100))
+      );
+    }
+
+    // Validation blueprint for StudentProfile (/students/{studentSlug})
+    function isValidStudentProfile(data, studentSlug) {
+      return (
+        data.keys().hasAll(['studentSlug', 'userName', 'totalAttempts', 'lastSubjectId', 'lastSubjectName', 'lastScore', 'lastTotal', 'lastDate', 'updatedAt', 'updatedAtMs']) &&
+        data.keys().hasOnly(['studentSlug', 'userName', 'totalAttempts', 'completedSubjects', 'completedCount', 'lastSubjectId', 'lastSubjectName', 'lastScore', 'lastTotal', 'lastDate', 'updatedAt', 'updatedAtMs']) &&
+        data.studentSlug is string &&
+        data.studentSlug == studentSlug &&
+        isValidSlug(data.studentSlug) &&
+        data.userName is string &&
+        data.userName.size() >= 1 &&
+        data.userName.size() <= 80 &&
+        data.totalAttempts is int &&
+        data.totalAttempts >= 1 &&
+        data.totalAttempts <= 10000 &&
+        (!data.keys().hasAny(['completedSubjects']) || isValidCompletedSubjects(data.completedSubjects)) &&
+        (!data.keys().hasAny(['completedCount']) || (data.completedCount is int && data.completedCount >= 0 && data.completedCount <= 10)) &&
+        data.lastSubjectId is string &&
+        data.lastSubjectId.size() <= 20 &&
+        data.lastSubjectId.matches('^(lich-su|dia-li|gdcd|tin-hoc|khtn|vat-li|hoa-hoc|sinh-hoc)$') &&
+        data.lastSubjectName is string &&
+        data.lastSubjectName.size() >= 1 &&
+        data.lastSubjectName.size() <= 100 &&
+        data.lastScore is int &&
+        data.lastTotal is int &&
+        isValidSubjectTuple(data.lastSubjectId, data.lastSubjectName, data.lastTotal) &&
+        data.lastScore >= 0 &&
+        data.lastScore <= data.lastTotal &&
+        data.lastDate is string &&
+        data.lastDate.size() >= 1 &&
+        data.lastDate.size() <= 30 &&
+        data.updatedAt == request.time &&
+        data.updatedAtMs is int &&
+        data.updatedAtMs >= 0
+      );
+    }
+
+    // Validation blueprint for StudentAttempt (/students/{studentSlug}/attempts/{attemptId})
+    function isValidStudentAttempt(data, studentSlug) {
+      return (
+        data.keys().hasAll(['studentSlug', 'subjectId', 'subjectName', 'score', 'total', 'date', 'timeSpentSeconds', 'userName', 'createdAt']) &&
+        data.keys().hasOnly(['studentSlug', 'subjectId', 'subjectName', 'score', 'total', 'date', 'timeSpentSeconds', 'userName', 'difficultyLabel', 'difficultyValue', 'createdAt']) &&
+        data.studentSlug is string &&
+        data.studentSlug == studentSlug &&
+        isValidSlug(data.studentSlug) &&
         data.subjectId is string &&
         data.subjectId.size() <= 20 &&
         data.subjectId.matches('^(lich-su|dia-li|gdcd|tin-hoc|khtn|vat-li|hoa-hoc|sinh-hoc)$') &&
@@ -36,16 +117,7 @@ service cloud.firestore {
         data.subjectName.size() <= 100 &&
         data.score is int &&
         data.total is int &&
-        (
-          (data.subjectId == 'lich-su' && data.subjectName == 'Lịch Sử 8' && data.total == 17) ||
-          (data.subjectId == 'dia-li' && data.subjectName == 'Địa Lí 8' && data.total == 17) ||
-          (data.subjectId == 'gdcd' && data.subjectName == 'Giáo Dục Công Dân 8' && data.total == 34) ||
-          (data.subjectId == 'tin-hoc' && data.subjectName == 'Tin Học 8' && data.total == 57) ||
-          (data.subjectId == 'khtn' && data.subjectName == 'Khoa Học Tự Nhiên 8' && data.total == 69) ||
-          (data.subjectId == 'vat-li' && data.subjectName == 'Vật Lí 8' && data.total == 15) ||
-          (data.subjectId == 'hoa-hoc' && data.subjectName == 'Hóa Học 8' && data.total == 42) ||
-          (data.subjectId == 'sinh-hoc' && data.subjectName == 'Sinh Học 8' && data.total == 12)
-        ) &&
+        isValidSubjectTuple(data.subjectId, data.subjectName, data.total) &&
         data.score >= 0 &&
         data.score <= data.total &&
         data.date is string &&
@@ -63,29 +135,64 @@ service cloud.firestore {
       );
     }
 
-    // Validation blueprint for ChatChannel
+    // Validation blueprint for LeaderboardEntry (synchronized with firebase-blueprint.json)
+    function isValidLeaderboardEntry(data) {
+      return (
+        data.keys().hasAll(['subjectId', 'subjectName', 'score', 'total', 'date', 'timeSpentSeconds', 'userName', 'createdAt']) &&
+        data.keys().hasOnly(['subjectId', 'subjectName', 'score', 'total', 'date', 'timeSpentSeconds', 'userName', 'difficultyLabel', 'difficultyValue', 'createdAt']) &&
+        data.subjectId is string &&
+        data.subjectId.size() <= 20 &&
+        data.subjectId.matches('^(lich-su|dia-li|gdcd|tin-hoc|khtn|vat-li|hoa-hoc|sinh-hoc)$') &&
+        data.subjectName is string &&
+        data.subjectName.size() >= 1 &&
+        data.subjectName.size() <= 100 &&
+        data.score is int &&
+        data.total is int &&
+        isValidSubjectTuple(data.subjectId, data.subjectName, data.total) &&
+        data.score >= 0 &&
+        data.score <= data.total &&
+        data.date is string &&
+        data.date.size() >= 1 &&
+        data.date.size() <= 30 &&
+        data.timeSpentSeconds is int &&
+        data.timeSpentSeconds >= 0 &&
+        data.timeSpentSeconds <= 3600 &&
+        data.userName is string &&
+        data.userName.size() >= 1 &&
+        data.userName.size() <= 80 &&
+        (!data.keys().hasAny(['difficultyLabel']) || (data.difficultyLabel is string && data.difficultyLabel.size() <= 20)) &&
+        (!data.keys().hasAny(['difficultyValue']) || (data.difficultyValue is int && data.difficultyValue >= 0 && data.difficultyValue <= 100)) &&
+        data.createdAt == request.time
+      );
+    }
+
+    // Validation blueprint for ChatChannel (group, dm, custom_group)
     function isValidChatChannel(data, channelId) {
       return (
         data.keys().hasAll(['channelId', 'channelType', 'participants', 'participantNames', 'lastMessageText', 'lastSenderName', 'lastMessageAt', 'lastMessageAtMs']) &&
-        data.keys().hasOnly(['channelId', 'channelType', 'participants', 'participantNames', 'lastMessageText', 'lastSenderName', 'lastMessageAt', 'lastMessageAtMs']) &&
+        data.keys().hasOnly(['channelId', 'channelType', 'groupName', 'createdBy', 'createdBySlug', 'participants', 'participantNames', 'lastMessageText', 'lastSenderName', 'lastMessageAt', 'lastMessageAtMs']) &&
         data.channelId is string &&
         data.channelId == channelId &&
         isValidId(data.channelId) &&
         data.channelType is string &&
-        data.channelType.size() <= 10 &&
-        data.channelType in ['group', 'dm'] &&
+        data.channelType.size() <= 15 &&
+        data.channelType in ['group', 'dm', 'custom_group'] &&
+        (!data.keys().hasAny(['groupName']) || (data.groupName is string && data.groupName.size() >= 1 && data.groupName.size() <= 60)) &&
+        (!data.keys().hasAny(['createdBy']) || (data.createdBy is string && data.createdBy.size() <= 80)) &&
+        (!data.keys().hasAny(['createdBySlug']) || isValidSlug(data.createdBySlug)) &&
         data.participants is list &&
         data.participants.size() >= 1 &&
-        data.participants.size() <= 2 &&
+        data.participants.size() <= 60 &&
         data.participants[0] is string &&
         data.participants[0].size() <= 60 &&
-        (data.participants.size() == 1 || (data.participants[1] is string && data.participants[1].size() <= 60)) &&
+        (data.participants.size() < 2 || (data.participants[1] is string && data.participants[1].size() <= 60)) &&
         data.participantNames is list &&
         data.participantNames.size() >= 1 &&
-        data.participantNames.size() <= 2 &&
+        data.participantNames.size() <= 60 &&
+        data.participantNames.size() == data.participants.size() &&
         data.participantNames[0] is string &&
         data.participantNames[0].size() <= 80 &&
-        (data.participantNames.size() == 1 || (data.participantNames[1] is string && data.participantNames[1].size() <= 80)) &&
+        (data.participantNames.size() < 2 || (data.participantNames[1] is string && data.participantNames[1].size() <= 80)) &&
         data.lastMessageText is string &&
         data.lastMessageText.size() <= 200 &&
         data.lastSenderName is string &&
@@ -93,7 +200,8 @@ service cloud.firestore {
         data.lastSenderName.size() <= 80 &&
         data.lastMessageAt == request.time &&
         data.lastMessageAtMs is int &&
-        data.lastMessageAtMs >= 0
+        data.lastMessageAtMs >= 0 &&
+        (data.channelType != 'custom_group' || (data.keys().hasAny(['groupName']) && data.participants.size() >= 2))
       );
     }
 
@@ -101,13 +209,13 @@ service cloud.firestore {
     function isValidChatMessage(data, channelId) {
       return (
         data.keys().hasAll(['channelId', 'channelType', 'senderName', 'senderSlug', 'recipientName', 'recipientSlug', 'text', 'isRecalled', 'createdAt', 'createdAtMs']) &&
-        data.keys().hasOnly(['channelId', 'channelType', 'senderName', 'senderSlug', 'recipientName', 'recipientSlug', 'text', 'isRecalled', 'createdAt', 'createdAtMs', 'recalledAt', 'recalledBy']) &&
+        data.keys().hasOnly(['channelId', 'channelType', 'senderName', 'senderSlug', 'recipientName', 'recipientSlug', 'text', 'imageData', 'isRecalled', 'createdAt', 'createdAtMs', 'recalledAt', 'recalledBy']) &&
         data.channelId is string &&
         data.channelId == channelId &&
         isValidId(data.channelId) &&
         data.channelType is string &&
-        data.channelType.size() <= 10 &&
-        data.channelType in ['group', 'dm'] &&
+        data.channelType.size() <= 15 &&
+        data.channelType in ['group', 'dm', 'custom_group'] &&
         data.senderName is string &&
         data.senderName.size() >= 1 &&
         data.senderName.size() <= 80 &&
@@ -118,6 +226,7 @@ service cloud.firestore {
         data.recipientSlug.size() <= 60 &&
         data.text is string &&
         data.text.size() <= 1000 &&
+        (!data.keys().hasAny(['imageData']) || isValidImageDataUrl(data.imageData)) &&
         data.isRecalled is bool &&
         data.createdAtMs is int &&
         data.createdAtMs >= 0 &&
@@ -129,12 +238,12 @@ service cloud.firestore {
     function isValidRecalledMessage(data) {
       return (
         data.keys().hasAll(['originalMessageId', 'channelId', 'channelType', 'senderName', 'senderSlug', 'recipientName', 'recipientSlug', 'originalText', 'recalledBy', 'recalledBySlug', 'originalCreatedAtMs', 'recalledAt', 'recalledAtMs']) &&
-        data.keys().hasOnly(['originalMessageId', 'channelId', 'channelType', 'senderName', 'senderSlug', 'recipientName', 'recipientSlug', 'originalText', 'recalledBy', 'recalledBySlug', 'originalCreatedAtMs', 'recalledAt', 'recalledAtMs']) &&
+        data.keys().hasOnly(['originalMessageId', 'channelId', 'channelType', 'senderName', 'senderSlug', 'recipientName', 'recipientSlug', 'originalText', 'originalImageData', 'recalledBy', 'recalledBySlug', 'originalCreatedAtMs', 'recalledAt', 'recalledAtMs']) &&
         isValidId(data.originalMessageId) &&
         isValidId(data.channelId) &&
         data.channelType is string &&
-        data.channelType.size() <= 10 &&
-        data.channelType in ['group', 'dm'] &&
+        data.channelType.size() <= 15 &&
+        data.channelType in ['group', 'dm', 'custom_group'] &&
         data.senderName is string &&
         data.senderName.size() >= 1 &&
         data.senderName.size() <= 80 &&
@@ -144,8 +253,9 @@ service cloud.firestore {
         data.recipientSlug is string &&
         data.recipientSlug.size() <= 60 &&
         data.originalText is string &&
-        data.originalText.size() >= 1 &&
         data.originalText.size() <= 1000 &&
+        (!data.keys().hasAny(['originalImageData']) || isValidImageDataUrl(data.originalImageData)) &&
+        (data.originalText.size() >= 1 || (data.keys().hasAny(['originalImageData']) && data.originalImageData.size() >= 20)) &&
         data.recalledBy is string &&
         data.recalledBy.size() >= 1 &&
         data.recalledBy.size() <= 80 &&
@@ -158,7 +268,33 @@ service cloud.firestore {
       );
     }
 
-    // Public leaderboard of immutable quiz results
+    // Per-student folders grouping all study/quiz attempts for each student
+    match /students/{studentSlug} {
+      allow get: if isValidSlug(studentSlug);
+      allow list: if request.query.limit <= 100;
+      allow create: if isValidSlug(studentSlug) && isValidStudentProfile(incoming(), studentSlug);
+      allow update: if (
+        isValidSlug(studentSlug) &&
+        isValidStudentProfile(incoming(), studentSlug) &&
+        incoming().studentSlug == existing().studentSlug &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['userName', 'totalAttempts', 'completedSubjects', 'completedCount', 'lastSubjectId', 'lastSubjectName', 'lastScore', 'lastTotal', 'lastDate', 'updatedAt', 'updatedAtMs'])
+      );
+      allow delete: if false;
+
+      match /attempts/{attemptId} {
+        allow get: if isValidSlug(studentSlug) && isValidId(attemptId);
+        allow list: if isValidSlug(studentSlug) && request.query.limit <= 100;
+        allow create: if (
+          isValidSlug(studentSlug) &&
+          isValidId(attemptId) &&
+          isValidStudentAttempt(incoming(), studentSlug) &&
+          existsAfter(/databases/$(database)/documents/students/$(studentSlug))
+        );
+        allow update, delete: if false;
+      }
+    }
+
+    // Legacy public leaderboard of immutable quiz results
     match /leaderboard/{entryId} {
       allow get: if isValidId(entryId);
       allow list: if (
@@ -169,11 +305,11 @@ service cloud.firestore {
       allow update, delete: if false;
     }
 
-    // Group & DM channels
+    // Class group, private custom group, & DM channels
     match /chat_channels/{channelId} {
       allow get: if isValidId(channelId);
       allow list: if (
-        resource.data.channelType in ['group', 'dm'] &&
+        resource.data.channelType in ['group', 'dm', 'custom_group'] &&
         request.query.limit <= 100
       );
       allow create: if isValidId(channelId) && isValidChatChannel(incoming(), channelId);
@@ -196,7 +332,7 @@ service cloud.firestore {
           isValidId(messageId) &&
           isValidChatMessage(incoming(), channelId) &&
           incoming().isRecalled == false &&
-          incoming().text.size() >= 1 &&
+          (incoming().text.size() >= 1 || (incoming().keys().hasAny(['imageData']) && incoming().imageData.size() >= 20)) &&
           incoming().createdAt == request.time &&
           !incoming().keys().hasAny(['recalledAt', 'recalledBy']) &&
           existsAfter(/databases/$(database)/documents/chat_channels/$(channelId))
@@ -208,6 +344,7 @@ service cloud.firestore {
           existing().isRecalled == false &&
           incoming().isRecalled == true &&
           incoming().text == '' &&
+          (!incoming().keys().hasAny(['imageData']) || incoming().imageData == '') &&
           incoming().recalledAt == request.time &&
           incoming().keys().hasAny(['recalledBy']) &&
           incoming().channelId == existing().channelId &&
@@ -218,13 +355,13 @@ service cloud.firestore {
           incoming().recipientSlug == existing().recipientSlug &&
           incoming().createdAt == existing().createdAt &&
           incoming().createdAtMs == existing().createdAtMs &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['isRecalled', 'text', 'recalledAt', 'recalledBy'])
+          incoming().diff(existing()).affectedKeys().hasOnly(['isRecalled', 'text', 'imageData', 'recalledAt', 'recalledBy'])
         );
         allow delete: if false;
       }
     }
 
-    // Separate archive collection for recalled messages
+    // Separate archive collection for recalled messages (text and/or images)
     match /recalled_messages/{recallId} {
       allow get: if isValidId(recallId);
       allow list: if request.query.limit <= 100;

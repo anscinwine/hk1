@@ -43,6 +43,7 @@ import {
 } from './data/classStudents';
 import {
   fetchLeaderboard,
+  migrateLegacyLeaderboardToStudents,
   saveTestResult,
   LeaderboardEntry,
   ChatChannel,
@@ -413,42 +414,20 @@ function LiquidVesselsDiagram() {
 interface StudentHistoryModalProps {
   studentName: string;
   leaderboard: LeaderboardEntry[];
-  clientIp: string;
   onClose: () => void;
 }
 
 function StudentHistoryModal({
   studentName,
   leaderboard,
-  clientIp,
   onClose,
 }: StudentHistoryModalProps) {
-  const [liveStatus, setLiveStatus] = useState<string>('Đang kiểm tra...');
-
-  useEffect(() => {
-    const checkStatus = () => {
-      try {
-        const raw = localStorage.getItem(`hk1_active_${normalizeVietnameseName(studentName)}`);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Date.now() - parsed.updatedAt < 6000) {
-            setLiveStatus(`Đang làm bài: ${parsed.subjectName} (Câu ${parsed.currentIndex + 1}/${parsed.total}) - Thời gian còn lại: ${formatTime(parsed.timeLeft)}`);
-            return;
-          }
-        }
-      } catch (e) {
-        // ignore
-      }
-      setLiveStatus('Đang rảnh / Xem lại lịch sử');
-    };
-
-    checkStatus();
-    const timer = setInterval(checkStatus, 1000);
-    return () => clearInterval(timer);
-  }, [studentName]);
-
   const historyEntries = leaderboard.filter(
     (item) => normalizeVietnameseName(item.userName) === normalizeVietnameseName(studentName)
+  );
+
+  const completedSubjects = EXAM_SUBJECTS.filter((sub) =>
+    historyEntries.some((e) => e.subjectId === sub.id)
   );
 
   return (
@@ -472,11 +451,7 @@ function StudentHistoryModal({
           <div className="space-y-1">
             <h3 className="text-lg sm:text-xl font-bold">Lịch sử làm bài</h3>
             <p className="text-sm pencil-text-muted">
-              Học sinh: <strong className="opacity-100">{studentName}</strong> | IP: <span className="font-mono text-xs">{clientIp}</span>
-            </p>
-            <p className="text-xs font-semibold text-ok flex items-center gap-1.5 pt-0.5">
-              <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
-              <span>Trạng thái: {liveStatus}</span>
+              Học sinh: <strong className="opacity-100">{studentName}</strong>
             </p>
           </div>
           <button
@@ -489,6 +464,27 @@ function StudentHistoryModal({
         </div>
 
         <div className="p-5 sm:p-6 overflow-y-auto flex-1 min-h-0 space-y-6">
+          <div className="surface-table p-3.5 sm:p-4 space-y-2">
+            <p className="text-xs font-semibold pencil-text-muted">
+              Đã hoàn thành ({completedSubjects.length}/{EXAM_SUBJECTS.length} môn)
+            </p>
+            {completedSubjects.length === 0 ? (
+              <p className="text-xs pencil-text-muted italic">Chưa hoàn thành môn nào.</p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {completedSubjects.map((sub) => (
+                  <span
+                    key={sub.id}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold status-ok"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>{sub.name}</span>
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
           {historyEntries.length === 0 ? (
             <div className="pencil-box-muted p-8 text-center text-sm pencil-text-muted italic">
               Học sinh này chưa thực hiện bài ôn tập nào trên hệ thống.
@@ -674,31 +670,9 @@ function QuizApp() {
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [isLoadingLeaderboard, setIsLoadingLeaderboard] = useState(false);
   const [leaderboardError, setLeaderboardError] = useState<string | null>(null);
+  const [isMigratingLegacy, setIsMigratingLegacy] = useState(false);
+  const [migrationMessage, setMigrationMessage] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
-  const [clientIp, setClientIp] = useState<string>('Đang tải IP...');
-
-  useEffect(() => {
-    fetch('https://api.ipify.org?format=json')
-      .then((res) => res.json())
-      .then((data) => setClientIp(data.ip || '127.0.0.1'))
-      .catch(() => setClientIp('127.0.0.1 (Local)'));
-  }, []);
-
-  useEffect(() => {
-    if (testState === 'testing' && selectedSubject && user) {
-      const activeData = {
-        userName: user.name,
-        subjectName: selectedSubject.name,
-        currentIndex,
-        total: currentQuestions.length,
-        timeLeft,
-        updatedAt: Date.now(),
-      };
-      localStorage.setItem(`hk1_active_${normalizeVietnameseName(user.name)}`, JSON.stringify(activeData));
-    } else if (user) {
-      localStorage.removeItem(`hk1_active_${normalizeVietnameseName(user.name)}`);
-    }
-  }, [testState, selectedSubject, currentIndex, currentQuestions.length, timeLeft, user]);
 
   // Pen writing effect for title when user is not logged in
   useEffect(() => {
@@ -729,6 +703,31 @@ function QuizApp() {
       setIsLoadingLeaderboard(false);
     }
   }, []);
+
+  const hasLegacyEntries = useMemo(
+    () => leaderboard.some((entry) => Boolean(entry.id && entry.id.startsWith('legacy_'))),
+    [leaderboard]
+  );
+
+  const handleMigrateLegacy = useCallback(async () => {
+    if (isMigratingLegacy) return;
+    setIsMigratingLegacy(true);
+    setMigrationMessage(null);
+    try {
+      const { migratedCount, studentCount } = await migrateLegacyLeaderboardToStudents();
+      await loadLeaderboard();
+      setMigrationMessage(
+        migratedCount > 0
+          ? `Đã chuyển ${migratedCount} bản ghi (${studentCount} học sinh) sang mục students.`
+          : 'Tất cả bản ghi đã được chuyển sang mục students.'
+      );
+    } catch (error) {
+      console.error('Migration failed:', error);
+      setMigrationMessage('Chuyển dữ liệu chưa thành công. Vui lòng thử lại.');
+    } finally {
+      setIsMigratingLegacy(false);
+    }
+  }, [isMigratingLegacy, loadLeaderboard]);
 
   // Load leaderboard from Firestore on mount
   useEffect(() => {
@@ -896,6 +895,14 @@ function QuizApp() {
     [chatChannels, mySlug]
   );
 
+  const myCustomGroups = useMemo(
+    () =>
+      chatChannels
+        .filter((ch) => ch.channelType === 'custom_group' && ch.participants.includes(mySlug))
+        .sort((a, b) => b.lastMessageAtMs - a.lastMessageAtMs),
+    [chatChannels, mySlug]
+  );
+
   const getDmPartnerName = useCallback(
     (ch: ChatChannel) => {
       const idx = ch.participants.findIndex((p) => p !== mySlug);
@@ -911,11 +918,14 @@ function QuizApp() {
     for (const ch of myDmChannels) {
       ids.add(ch.channelId);
     }
+    for (const ch of myCustomGroups) {
+      ids.add(ch.channelId);
+    }
     if (activeChatChannelId) {
       ids.add(activeChatChannelId);
     }
     return Array.from(ids).sort().join('|');
-  }, [mySlug, myDmChannels, activeChatChannelId]);
+  }, [mySlug, myDmChannels, myCustomGroups, activeChatChannelId]);
 
   // Maintain persistent realtime message subscriptions per active/relevant channel
   useEffect(() => {
@@ -970,7 +980,11 @@ function QuizApp() {
     const counts: Record<string, number> = {};
     if (!mySlug) return counts;
     const baselineMs = lastReadMap.__init || 0;
-    const ids = [GROUP_CHANNEL_ID, ...myDmChannels.map((c) => c.channelId)];
+    const ids = [
+      GROUP_CHANNEL_ID,
+      ...myDmChannels.map((c) => c.channelId),
+      ...myCustomGroups.map((c) => c.channelId),
+    ];
     for (const id of ids) {
       if (showChatModal && activeChatChannelId === id) {
         counts[id] = 0;
@@ -987,15 +1001,26 @@ function QuizApp() {
       counts[id] = n;
     }
     return counts;
-  }, [mySlug, myDmChannels, messagesByChannel, lastReadMap, showChatModal, activeChatChannelId]);
+  }, [
+    mySlug,
+    myDmChannels,
+    myCustomGroups,
+    messagesByChannel,
+    lastReadMap,
+    showChatModal,
+    activeChatChannelId,
+  ]);
 
   const totalUnreadCount = useMemo(() => {
     let sum = unreadByChannel[GROUP_CHANNEL_ID] || 0;
     for (const ch of myDmChannels) {
       sum += unreadByChannel[ch.channelId] || 0;
     }
+    for (const ch of myCustomGroups) {
+      sum += unreadByChannel[ch.channelId] || 0;
+    }
     return sum;
-  }, [unreadByChannel, myDmChannels]);
+  }, [unreadByChannel, myDmChannels, myCustomGroups]);
 
   const allDmEntries = useMemo(() => {
     if (!mySlug) return [] as Array<{
@@ -1473,7 +1498,7 @@ function QuizApp() {
               </div>
             </div>
 
-            {/* 4 Subject Cards (no Mã đề) */}
+            {/* Subject Cards */}
             <div className="space-y-4">
               <h3 className="text-base sm:text-lg font-bold flex items-center gap-2">
                 <BookOpen className="w-5 h-5 pencil-text-muted" />
@@ -1600,22 +1625,39 @@ function QuizApp() {
                 onClick={(e) => e.stopPropagation()}
                 className="pencil-box max-w-5xl w-full max-h-[90vh] flex flex-col overflow-hidden"
               >
-                <div className="shrink-0 p-5 sm:px-6 flex items-center justify-between border-b pencil-divider surface-header">
+                <div className="shrink-0 p-5 sm:px-6 flex flex-wrap items-center justify-between gap-3 border-b pencil-divider surface-header">
                   <div className="flex items-center gap-3 min-w-0">
                     <BarChart3 className="w-6 h-6 shrink-0" />
                     <h3 className="text-lg sm:text-xl font-bold truncate">
                       Bảng Tiến Độ & Xếp Hạng Lớp {CLASS_NAME}
                     </h3>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowLeaderboardModal(false)}
-                    aria-label="Đóng"
-                    className="w-9 h-9 badge-accent font-bold rounded-xl flex items-center justify-center cursor-pointer hover:opacity-85 transition shrink-0"
-                  >
-                    <X className="w-5 h-5" />
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {isAdminViewer && hasLegacyEntries && (
+                      <button
+                        type="button"
+                        disabled={isMigratingLegacy}
+                        onClick={handleMigrateLegacy}
+                        className="px-3 py-2 rounded-xl pencil-btn pencil-btn-secondary text-xs font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        {isMigratingLegacy ? 'Đang gom dữ liệu...' : 'Gom sang students'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setShowLeaderboardModal(false)}
+                      aria-label="Đóng"
+                      className="w-9 h-9 badge-accent font-bold rounded-xl flex items-center justify-center cursor-pointer hover:opacity-85 transition shrink-0"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
                 </div>
+                {isAdminViewer && migrationMessage && (
+                  <div className="shrink-0 px-5 sm:px-6 py-2.5 border-b pencil-divider-subtle status-ok text-xs font-semibold">
+                    {migrationMessage}
+                  </div>
+                )}
 
                 {/* 7 Subject Tabs */}
                 <div className="shrink-0 px-4 sm:px-6 py-3 border-b pencil-divider-subtle surface-subtle">
@@ -1951,7 +1993,6 @@ function QuizApp() {
               key={selectedStudentHistoryName}
               studentName={selectedStudentHistoryName}
               leaderboard={leaderboard}
-              clientIp={clientIp}
               onClose={() => setSelectedStudentHistoryName(null)}
             />
           )}
@@ -1965,6 +2006,7 @@ function QuizApp() {
               currentUserName={user.name}
               initialTarget={chatTarget}
               groupChannel={groupChannel}
+              customGroups={myCustomGroups}
               dmEntries={allDmEntries}
               messagesByChannel={messagesByChannel}
               loadingByChannel={loadingByChannel}
@@ -1972,6 +2014,9 @@ function QuizApp() {
               onMarkChannelRead={markChannelRead}
               onActiveChannelChange={setActiveChatChannelId}
               onDmOpened={recordCreatedDm}
+              onCustomGroupCreated={(ch) =>
+                setChatChannels((prev) => [ch, ...prev.filter((x) => x.channelId !== ch.channelId)])
+              }
               onClose={() => setShowChatModal(false)}
             />
           )}
@@ -2527,7 +2572,8 @@ function QuizApp() {
               <div className="space-y-1.5">
                 <h2 className="text-2xl sm:text-3xl font-bold">Kết Quả Bài Ôn Tập</h2>
                 <p className="pencil-text-muted text-base">
-                  Chúc mừng {user.name} đã hoàn thành!
+                  Chúc mừng {user.name} đã hoàn thành môn{' '}
+                  <strong className="opacity-100">{selectedSubject.name}</strong>!
                 </p>
               </div>
 

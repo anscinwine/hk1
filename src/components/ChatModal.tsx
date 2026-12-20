@@ -1,13 +1,15 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Archive,
   ArrowLeft,
+  Check,
   Clock,
   MessageCircle,
   RotateCcw,
   Search,
   Send,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -17,17 +19,21 @@ import {
   ChatMessage,
   GROUP_CHANNEL_ID,
   RecalledMessage,
+  createCustomGroupChat,
   getDmChannelId,
   recallChatMessage,
   sendChatMessage,
   subscribeToRecalledMessages,
   toSafeSlug,
 } from '../firebase';
+import { ALLOWED_IMAGE_MIME_TYPES, compressImageToDataUrl } from '../utils/imageUtils';
 import { splitProfanitySegments } from '../utils/profanityFilter';
 
 export interface ActiveChatTarget {
-  type: 'group' | 'dm';
+  type: 'group' | 'dm' | 'custom_group';
   recipientName?: string;
+  channelId?: string;
+  groupName?: string;
 }
 
 export interface DmSidebarEntry {
@@ -42,6 +48,7 @@ interface ChatModalProps {
   currentUserName: string;
   initialTarget?: ActiveChatTarget | null;
   groupChannel: ChatChannel | null;
+  customGroups: ChatChannel[];
   dmEntries: DmSidebarEntry[];
   messagesByChannel: Record<string, ChatMessage[]>;
   loadingByChannel: Record<string, boolean>;
@@ -49,6 +56,7 @@ interface ChatModalProps {
   onMarkChannelRead: (channelId: string, latestMessageMs?: number) => void;
   onActiveChannelChange?: (channelId: string | null) => void;
   onDmOpened?: (recipientName: string) => void;
+  onCustomGroupCreated?: (channel: ChatChannel) => void;
   onClose: () => void;
 }
 
@@ -208,6 +216,7 @@ export function ChatModal({
   currentUserName,
   initialTarget,
   groupChannel,
+  customGroups,
   dmEntries,
   messagesByChannel,
   loadingByChannel,
@@ -215,32 +224,53 @@ export function ChatModal({
   onMarkChannelRead,
   onActiveChannelChange,
   onDmOpened,
+  onCustomGroupCreated,
   onClose,
 }: ChatModalProps) {
   const mySlug = useMemo(() => toSafeSlug(currentUserName), [currentUserName]);
   const isAdminViewer = mySlug === 'do_quy_vuong';
 
-  const [activeTarget, setActiveTarget] = useState<ActiveChatTarget>(() =>
-    initialTarget && initialTarget.type === 'dm' && initialTarget.recipientName
-      ? { type: 'dm', recipientName: initialTarget.recipientName }
-      : { type: 'group' }
-  );
+  const [activeTarget, setActiveTarget] = useState<ActiveChatTarget>(() => {
+    if (initialTarget?.type === 'dm' && initialTarget.recipientName) {
+      return { type: 'dm', recipientName: initialTarget.recipientName };
+    }
+    if (initialTarget?.type === 'custom_group' && initialTarget.channelId) {
+      return {
+        type: 'custom_group',
+        channelId: initialTarget.channelId,
+        groupName: initialTarget.groupName,
+      };
+    }
+    return { type: 'group' };
+  });
 
-  // On mobile screens, show the left conversation list first unless a specific DM was passed
+  // On mobile screens, show the left conversation list first unless a specific chat was passed
   const [mobileShowList, setMobileShowList] = useState<boolean>(
-    () => !(initialTarget && initialTarget.type === 'dm' && initialTarget.recipientName)
+    () =>
+      !(
+        (initialTarget?.type === 'dm' && initialTarget.recipientName) ||
+        (initialTarget?.type === 'custom_group' && initialTarget.channelId)
+      )
   );
 
   useEffect(() => {
-    if (initialTarget && initialTarget.type === 'dm' && initialTarget.recipientName) {
+    if (initialTarget?.type === 'dm' && initialTarget.recipientName) {
       setActiveTarget({ type: 'dm', recipientName: initialTarget.recipientName });
       setMobileShowList(false);
-    } else if (initialTarget && initialTarget.type === 'group') {
+    } else if (initialTarget?.type === 'custom_group' && initialTarget.channelId) {
+      setActiveTarget({
+        type: 'custom_group',
+        channelId: initialTarget.channelId,
+        groupName: initialTarget.groupName,
+      });
+      setMobileShowList(false);
+    } else if (initialTarget?.type === 'group') {
       setActiveTarget({ type: 'group' });
     }
   }, [initialTarget]);
 
   const isDm = activeTarget.type === 'dm';
+  const isCustomGroup = activeTarget.type === 'custom_group';
 
   const [activeTab, setActiveTab] = useState<'messages' | 'recalled'>('messages');
   const [showMembersPanel, setShowMembersPanel] = useState(false);
@@ -252,21 +282,52 @@ export function ChatModal({
   const [isLoadingRecalled, setIsLoadingRecalled] = useState(false);
 
   const [draftText, setDraftText] = useState('');
+  const [pendingImage, setPendingImage] = useState<string | null>(null);
+  const [isCompressingImage, setIsCompressingImage] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<string | null>(null);
+
   const [isSending, setIsSending] = useState(false);
   const [cooldownMs, setCooldownMs] = useState(() => readCooldownRemaining(mySlug));
   const [confirmRecallId, setConfirmRecallId] = useState<string | null>(null);
   const [recallingId, setRecallingId] = useState<string | null>(null);
 
+  // Create custom private group state
+  const [showCreateGroupModal, setShowCreateGroupModal] = useState(false);
+  const [newGroupName, setNewGroupName] = useState('');
+  const [newGroupSearch, setNewGroupSearch] = useState('');
+  const [selectedMemberNames, setSelectedMemberNames] = useState<string[]>([]);
+  const [isCreatingGroup, setIsCreatingGroup] = useState(false);
+  const [createGroupError, setCreateGroupError] = useState<string | null>(null);
+
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const lastScrolledChannelRef = useRef<string | null>(null);
+  const lastScrollCountRef = useRef<number>(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const memberSearchRef = useRef<HTMLInputElement | null>(null);
+  const groupNameInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeChannelId = useMemo(() => {
     if (isDm && activeTarget.recipientName) {
       return getDmChannelId(currentUserName, activeTarget.recipientName);
     }
+    if (isCustomGroup && activeTarget.channelId) {
+      return activeTarget.channelId;
+    }
     return GROUP_CHANNEL_ID;
-  }, [isDm, activeTarget.recipientName, currentUserName]);
+  }, [isDm, isCustomGroup, activeTarget.recipientName, activeTarget.channelId, currentUserName]);
+
+  const activeCustomGroup = useMemo(
+    () =>
+      isCustomGroup
+        ? customGroups.find((g) => g.channelId === activeChannelId) || null
+        : null,
+    [isCustomGroup, customGroups, activeChannelId]
+  );
+
+  const activeGroupDisplayName = isCustomGroup
+    ? activeCustomGroup?.groupName || activeTarget.groupName || 'Nhóm riêng'
+    : `Nhóm Lớp ${CLASS_NAME}`;
 
   const messages = messagesByChannel[activeChannelId] ?? [];
   const isLoadingMessages = Boolean(loadingByChannel[activeChannelId]) && messages.length === 0;
@@ -277,12 +338,25 @@ export function ChatModal({
     return () => onActiveChannelChange?.(null);
   }, [activeChannelId, onActiveChannelChange]);
 
-  // Reset sub-tab / popovers when switching channel
+  // Reset sub-tab / popovers / pending image when switching channel
   useEffect(() => {
     setActiveTab('messages');
     setConfirmRecallId(null);
     setChatError(null);
+    setPendingImage(null);
   }, [activeChannelId]);
+
+  // Close lightbox on Escape
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLightboxImage(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxImage]);
 
   // Mark active channel as read whenever viewing messages
   const latestMsgMs = messages.length > 0 ? messages[messages.length - 1].createdAtMs : 0;
@@ -317,9 +391,89 @@ export function ChatModal({
     }
   }, [showMembersPanel]);
 
+  // Focus group name when opening create-group modal
+  useEffect(() => {
+    if (showCreateGroupModal) {
+      const t = window.setTimeout(() => groupNameInputRef.current?.focus(), 140);
+      return () => window.clearTimeout(t);
+    }
+  }, [showCreateGroupModal]);
+
+  const processImageFile = useCallback(async (file: Blob) => {
+    setIsCompressingImage(true);
+    setChatError(null);
+    try {
+      const compressed = await compressImageToDataUrl(file);
+      setPendingImage(compressed);
+      inputRef.current?.focus();
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : 'Không thể xử lý hình ảnh.');
+    } finally {
+      setIsCompressingImage(false);
+    }
+  }, []);
+
+  const handlePasteImage = useCallback(
+    (items: DataTransferItemList | undefined | null) => {
+      if (!items) return false;
+      let sawUnsupportedFile = false;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item.kind === 'file') {
+          if (ALLOWED_IMAGE_MIME_TYPES.has(item.type)) {
+            const blob = item.getAsFile();
+            if (blob) {
+              void processImageFile(blob);
+              return true;
+            }
+          } else {
+            sawUnsupportedFile = true;
+          }
+        }
+      }
+      if (sawUnsupportedFile) {
+        setChatError('Chỉ hỗ trợ dán ảnh chụp màn hình (PNG, JPG, WebP), không hỗ trợ tệp khác.');
+        return true;
+      }
+      return false;
+    },
+    [processImageFile]
+  );
+
+  // Silent clipboard image paste while chat modal is open
+  useEffect(() => {
+    if (showCreateGroupModal || lightboxImage || (isAdminViewer && activeTab !== 'messages')) {
+      return;
+    }
+    const onWindowPaste = (e: ClipboardEvent) => {
+      const activeEl = document.activeElement;
+      if (activeEl instanceof HTMLInputElement && activeEl !== inputRef.current) {
+        return;
+      }
+      const handled = handlePasteImage(e.clipboardData?.items);
+      if (handled) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, [handlePasteImage, showCreateGroupModal, lightboxImage, isAdminViewer, activeTab]);
+
   const selectGroup = () => {
     setShowMembersPanel(false);
+    setMemberSearch('');
     setActiveTarget({ type: 'group' });
+    setMobileShowList(false);
+  };
+
+  const selectCustomGroup = (ch: ChatChannel) => {
+    setShowMembersPanel(false);
+    setMemberSearch('');
+    setActiveTarget({
+      type: 'custom_group',
+      channelId: ch.channelId,
+      groupName: ch.groupName || 'Nhóm riêng',
+    });
     setMobileShowList(false);
   };
 
@@ -349,12 +503,58 @@ export function ChatModal({
     return () => unsub();
   }, [activeTab, isAdminViewer]);
 
-  // Auto-scroll to bottom on new messages
-  useEffect(() => {
-    if (activeTab === 'messages') {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  const scrollMessagesToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    if (behavior === 'auto') {
+      container.scrollTop = container.scrollHeight;
+    } else {
+      container.scrollTo({ top: container.scrollHeight, behavior });
     }
-  }, [messages.length, activeChannelId, activeTab]);
+  }, []);
+
+  // Auto-scroll to latest message when opening a chat, switching channels, finishing load, or receiving new messages
+  useEffect(() => {
+    if (activeTab !== 'messages' || mobileShowList || isLoadingMessages) return;
+
+    const channelKey = `${activeChannelId}:${activeTab}`;
+    const isEnteringChannel = lastScrolledChannelRef.current !== channelKey;
+    const messageCountChanged = messages.length !== lastScrollCountRef.current;
+
+    if (!isEnteringChannel && !messageCountChanged) return;
+
+    const behavior: ScrollBehavior = isEnteringChannel ? 'auto' : 'smooth';
+    lastScrolledChannelRef.current = channelKey;
+    lastScrollCountRef.current = messages.length;
+
+    const raf = window.requestAnimationFrame(() => scrollMessagesToBottom(behavior));
+    // Re-run after AnimatePresence mode="wait" finishes mounting the incoming pane
+    const t = isEnteringChannel
+      ? window.setTimeout(() => scrollMessagesToBottom('auto'), 210)
+      : undefined;
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      if (t !== undefined) window.clearTimeout(t);
+    };
+  }, [activeChannelId, activeTab, mobileShowList, isLoadingMessages, messages.length, scrollMessagesToBottom]);
+
+  // Reset scroll tracker when leaving messages tab or going back to mobile list
+  useEffect(() => {
+    if (activeTab !== 'messages' || mobileShowList) {
+      lastScrolledChannelRef.current = null;
+    }
+  }, [activeTab, mobileShowList]);
+
+  const handleMessageImageLoad = useCallback(() => {
+    const container = messagesContainerRef.current;
+    if (!container) return;
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    if (distanceFromBottom < 280) {
+      container.scrollTop = container.scrollHeight;
+    }
+  }, []);
 
   const relevantRecalledItems = useMemo(
     () =>
@@ -364,11 +564,23 @@ export function ChatModal({
     [recalledItems, activeChannelId, isAdminViewer]
   );
 
-  // Filter sidebar DM list
+  // Filter sidebar conversations
   const normalizedSidebarQuery = normalizeVietnameseName(sidebarSearch.trim());
   const showGroupInSidebar =
     !normalizedSidebarQuery ||
     normalizeVietnameseName(`Nhóm Lớp ${CLASS_NAME} Chat chung`).includes(normalizedSidebarQuery);
+
+  const filteredCustomGroups = useMemo(() => {
+    if (!normalizedSidebarQuery) return customGroups;
+    return customGroups.filter((ch) => {
+      const nameMatch = normalizeVietnameseName(ch.groupName || '').includes(normalizedSidebarQuery);
+      const memberMatch = ch.participantNames.some((n) =>
+        normalizeVietnameseName(n).includes(normalizedSidebarQuery)
+      );
+      return nameMatch || memberMatch;
+    });
+  }, [customGroups, normalizedSidebarQuery]);
+
   const filteredDmEntries = useMemo(() => {
     if (!normalizedSidebarQuery) return dmEntries;
     return dmEntries.filter((entry) =>
@@ -376,14 +588,99 @@ export function ChatModal({
     );
   }, [dmEntries, normalizedSidebarQuery]);
 
-  // Filter class members list
+  // Members list for the active group (class group OR custom private group)
+  const activeGroupMembers = useMemo(() => {
+    if (isCustomGroup && activeCustomGroup) {
+      return activeCustomGroup.participants.map((slug, idx) => ({
+        slug,
+        name: activeCustomGroup.participantNames[idx] || slug,
+        subtitle: slug === mySlug ? 'Bạn' : slug === activeCustomGroup.createdBySlug ? 'Người tạo nhóm' : 'Thành viên',
+      }));
+    }
+    return CLASS_STUDENTS.map((s) => {
+      const slug = toSafeSlug(s.name);
+      return {
+        slug,
+        name: s.name,
+        subtitle: slug === mySlug ? 'Bạn' : `STT ${s.stt}`,
+      };
+    });
+  }, [isCustomGroup, activeCustomGroup, mySlug]);
+
   const filteredMembers = useMemo(() => {
     const q = normalizeVietnameseName(memberSearch.trim());
-    if (!q) return CLASS_STUDENTS;
-    return CLASS_STUDENTS.filter((s) => normalizeVietnameseName(s.name).includes(q));
-  }, [memberSearch]);
+    if (!q) return activeGroupMembers;
+    return activeGroupMembers.filter((m) => normalizeVietnameseName(m.name).includes(q));
+  }, [activeGroupMembers, memberSearch]);
+
+  // Selectable classmates for Create Custom Group modal (excluding self)
+  const selectableClassmates = useMemo(() => {
+    const q = normalizeVietnameseName(newGroupSearch.trim());
+    return CLASS_STUDENTS.filter((s) => {
+      if (toSafeSlug(s.name) === mySlug) return false;
+      if (!q) return true;
+      return normalizeVietnameseName(s.name).includes(q);
+    });
+  }, [newGroupSearch, mySlug]);
+
+  const toggleMemberSelection = (name: string) => {
+    setSelectedMemberNames((prev) =>
+      prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]
+    );
+  };
+
+  const openCreateGroupModal = () => {
+    setNewGroupName('');
+    setNewGroupSearch('');
+    setSelectedMemberNames([]);
+    setCreateGroupError(null);
+    setShowCreateGroupModal(true);
+  };
+
+  const handleCreateCustomGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = newGroupName.trim();
+    if (!trimmedName) {
+      setCreateGroupError('Vui lòng nhập tên nhóm.');
+      return;
+    }
+    if (selectedMemberNames.length < 1) {
+      setCreateGroupError('Vui lòng chọn ít nhất 1 thành viên.');
+      return;
+    }
+    setIsCreatingGroup(true);
+    setCreateGroupError(null);
+    try {
+      const created = await createCustomGroupChat({
+        groupName: trimmedName,
+        creatorName: currentUserName,
+        memberNames: selectedMemberNames,
+      });
+      onCustomGroupCreated?.(created);
+      setShowCreateGroupModal(false);
+      setActiveTarget({
+        type: 'custom_group',
+        channelId: created.channelId,
+        groupName: created.groupName || trimmedName,
+      });
+      setMobileShowList(false);
+    } catch (err) {
+      setCreateGroupError(
+        err instanceof Error ? err.message : 'Không thể tạo nhóm lúc này. Vui lòng thử lại.'
+      );
+    } finally {
+      setIsCreatingGroup(false);
+    }
+  };
 
   const groupUnreadCount = unreadByChannel[GROUP_CHANNEL_ID] || 0;
+  const totalCustomGroupUnread = useMemo(() => {
+    let total = 0;
+    for (const ch of customGroups) {
+      total += unreadByChannel[ch.channelId] || 0;
+    }
+    return total;
+  }, [customGroups, unreadByChannel]);
   const totalDmUnread = useMemo(() => {
     let total = 0;
     for (const entry of dmEntries) {
@@ -392,12 +689,19 @@ export function ChatModal({
     return total;
   }, [dmEntries, unreadByChannel]);
 
-  const totalSidebarUnread = groupUnreadCount + totalDmUnread;
+  const totalSidebarUnread = groupUnreadCount + totalCustomGroupUnread + totalDmUnread;
+
+  const canSend =
+    (Boolean(draftText.trim()) || Boolean(pendingImage)) &&
+    !isSending &&
+    !isCompressingImage &&
+    cooldownLeftSec <= 0;
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     const text = draftText.trim();
-    if (!text || isSending) return;
+    const imageData = pendingImage || undefined;
+    if ((!text && !imageData) || isSending || isCompressingImage) return;
 
     const rem = readCooldownRemaining(mySlug);
     if (rem > 0) {
@@ -410,14 +714,17 @@ export function ChatModal({
     try {
       await sendChatMessage({
         channelType: activeTarget.type,
+        channelId: isCustomGroup ? activeChannelId : undefined,
         senderName: currentUserName,
         recipientName: isDm ? activeTarget.recipientName : undefined,
         text,
+        imageData,
       });
       const sentAt = Date.now();
       saveLastSentTime(mySlug, sentAt);
       setCooldownMs(SEND_COOLDOWN_MS);
       setDraftText('');
+      setPendingImage(null);
       onMarkChannelRead(activeChannelId, sentAt);
       inputRef.current?.focus();
     } catch {
@@ -477,14 +784,26 @@ export function ChatModal({
                 </span>
               )}
             </div>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Đóng khung chat"
-              className="sm:hidden w-8 h-8 badge-accent rounded-xl flex items-center justify-center cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.92 }}
+                onClick={openCreateGroupModal}
+                aria-label="Tạo nhóm chat riêng"
+                title="Tạo nhóm chat riêng"
+                className="w-8 h-8 rounded-xl pencil-btn pencil-btn-secondary flex items-center justify-center cursor-pointer"
+              >
+                <UserPlus className="w-4 h-4" />
+              </motion.button>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Đóng khung chat"
+                className="sm:hidden w-8 h-8 badge-accent rounded-xl flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </div>
 
           {/* Sidebar Search */}
@@ -554,7 +873,80 @@ export function ChatModal({
               </motion.button>
             )}
 
-            {/* Divider if DMs exist */}
+            {/* Custom Private Groups Section */}
+            {filteredCustomGroups.length > 0 && (
+              <div className="px-2.5 pt-2.5 pb-1 text-[10px] font-bold uppercase tracking-wider pencil-text-muted">
+                Nhóm riêng
+              </div>
+            )}
+
+            {filteredCustomGroups.map((ch) => {
+              const isSelected = activeChannelId === ch.channelId;
+              const unread = isSelected ? 0 : unreadByChannel[ch.channelId] || 0;
+              const displayName = ch.groupName || 'Nhóm riêng';
+
+              return (
+                <motion.button
+                  key={ch.channelId}
+                  type="button"
+                  whileTap={{ scale: 0.985 }}
+                  onClick={() => selectCustomGroup(ch)}
+                  className={`w-full flex items-center gap-3 px-2.5 py-2.5 rounded-xl transition cursor-pointer text-left ${
+                    isSelected
+                      ? 'surface-row ring-1 ring-blue-500/40 bg-blue-500/10'
+                      : 'surface-hover'
+                  }`}
+                >
+                  <div className="relative shrink-0">
+                    <div
+                      className={`w-11 h-11 rounded-full border flex items-center justify-center ${getAvatarTone(
+                        ch.channelId
+                      )}`}
+                    >
+                      <Users className="w-5 h-5" />
+                    </div>
+                    {unread > 0 && (
+                      <span className="absolute -bottom-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center shadow-sm tabular-nums">
+                        {unread > 99 ? '99+' : unread}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`text-sm truncate ${
+                          unread > 0 ? 'font-bold' : 'font-semibold'
+                        }`}
+                      >
+                        {displayName}
+                      </span>
+                      {ch.lastMessageAtMs > 0 && (
+                        <span className="text-[10px] pencil-text-muted shrink-0 tabular-nums">
+                          {formatRelativeTime(ch.lastMessageAtMs)}
+                        </span>
+                      )}
+                    </div>
+                    <p
+                      className={`text-xs truncate mt-0.5 ${
+                        unread > 0 ? 'font-semibold' : 'pencil-text-muted'
+                      }`}
+                    >
+                      {ch.lastMessageText ? (
+                        <>
+                          {ch.lastSenderName}:{' '}
+                          <ProfanityText text={ch.lastMessageText} disableReveal />
+                        </>
+                      ) : (
+                        `${ch.participants.length} thành viên`
+                      )}
+                    </p>
+                  </div>
+                </motion.button>
+              );
+            })}
+
+            {/* Private 1-1 DMs Section */}
             {filteredDmEntries.length > 0 && (
               <div className="px-2.5 pt-2.5 pb-1 text-[10px] font-bold uppercase tracking-wider pencil-text-muted">
                 Chat riêng
@@ -623,11 +1015,13 @@ export function ChatModal({
               );
             })}
 
-            {!showGroupInSidebar && filteredDmEntries.length === 0 && (
-              <p className="text-center py-8 text-xs pencil-text-muted italic">
-                Không tìm thấy đoạn chat.
-              </p>
-            )}
+            {!showGroupInSidebar &&
+              filteredCustomGroups.length === 0 &&
+              filteredDmEntries.length === 0 && (
+                <p className="text-center py-8 text-xs pencil-text-muted italic">
+                  Không tìm thấy đoạn chat.
+                </p>
+              )}
           </div>
         </aside>
 
@@ -671,6 +1065,14 @@ export function ChatModal({
                   >
                     {getInitials(activeTarget.recipientName)}
                   </div>
+                ) : isCustomGroup ? (
+                  <div
+                    className={`w-9 h-9 rounded-full border flex items-center justify-center shrink-0 ${getAvatarTone(
+                      activeChannelId
+                    )}`}
+                  >
+                    <Users className="w-4 h-4" />
+                  </div>
                 ) : (
                   <div className="w-9 h-9 rounded-full badge-accent flex items-center justify-center shrink-0">
                     <Users className="w-4 h-4" />
@@ -679,12 +1081,12 @@ export function ChatModal({
 
                 <div className="min-w-0">
                   <h3 className="text-sm sm:text-base font-bold truncate">
-                    {isDm ? activeTarget.recipientName : `Nhóm Lớp ${CLASS_NAME}`}
+                    {isDm ? activeTarget.recipientName : activeGroupDisplayName}
                   </h3>
                   <p className="text-[11px] sm:text-xs pencil-text-muted truncate">
                     {isDm
                       ? `Tin nhắn riêng 1-1 · Bạn: ${currentUserName}`
-                      : `${CLASS_STUDENTS.length} thành viên · Bạn: ${currentUserName}`}
+                      : `${activeGroupMembers.length} thành viên · Bạn: ${currentUserName}`}
                   </p>
                 </div>
               </motion.div>
@@ -695,8 +1097,8 @@ export function ChatModal({
                 <button
                   type="button"
                   onClick={() => setShowMembersPanel((prev) => !prev)}
-                  aria-label="Thành viên lớp"
-                  title="Thành viên lớp"
+                  aria-label="Thành viên nhóm"
+                  title="Thành viên nhóm"
                   className={`px-2.5 sm:px-3 h-9 rounded-xl font-semibold text-xs sm:text-sm flex items-center gap-1.5 cursor-pointer transition shrink-0 ${
                     showMembersPanel ? 'badge-accent' : 'pencil-btn pencil-btn-secondary'
                   }`}
@@ -704,7 +1106,7 @@ export function ChatModal({
                   <Users className="w-4 h-4 shrink-0" />
                   <span className="hidden md:inline">Thành viên</span>
                   <span className="text-[11px] opacity-80 tabular-nums">
-                    {CLASS_STUDENTS.length}
+                    {activeGroupMembers.length}
                   </span>
                 </button>
               )}
@@ -720,7 +1122,7 @@ export function ChatModal({
             </div>
           </div>
 
-          {/* Sub-bar: Messages vs Recalled Archive (admin only) */}
+          {/* Sub-bar: Messages vs Recalled Archive (admin only, within conversations he belongs to) */}
           {isAdminViewer && (
             <div className="shrink-0 px-4 sm:px-5 py-2 border-b pencil-divider-subtle surface-subtle flex flex-wrap items-center gap-1.5">
               <button
@@ -762,7 +1164,10 @@ export function ChatModal({
                 className="flex-1 min-h-0 flex flex-col"
               >
                 {/* Messages Scroll Area */}
-                <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3">
+                <div
+                  ref={messagesContainerRef}
+                  className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3"
+                >
                   {chatError && (
                     <div className="p-3 rounded-xl status-err text-xs sm:text-sm font-semibold text-center">
                       {chatError}
@@ -833,13 +1238,31 @@ export function ChatModal({
                               </div>
                             ) : (
                               <div
-                                className={`px-4 py-2.5 rounded-2xl text-sm sm:text-base break-words leading-snug ${
+                                className={`min-w-0 rounded-2xl text-sm sm:text-base break-words leading-snug ${
                                   isMine
                                     ? 'badge-accent rounded-br-sm'
                                     : 'pencil-box-muted rounded-bl-sm'
-                                }`}
+                                } ${msg.imageData && !msg.text ? 'p-1.5' : 'px-4 py-2.5'}`}
                               >
-                                <ProfanityText text={msg.text} />
+                                {msg.imageData && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setLightboxImage(msg.imageData || null)}
+                                    className={`block w-full max-w-[260px] sm:max-w-[320px] cursor-zoom-in overflow-hidden rounded-xl ${
+                                      msg.text ? 'mb-2' : ''
+                                    }`}
+                                    aria-label="Xem ảnh phóng to"
+                                  >
+                                    <img
+                                      src={msg.imageData}
+                                      alt="Hình ảnh đính kèm"
+                                      decoding="async"
+                                      onLoad={handleMessageImageLoad}
+                                      className="block w-full max-h-64 rounded-xl object-contain"
+                                    />
+                                  </button>
+                                )}
+                                {msg.text && <ProfanityText text={msg.text} />}
                               </div>
                             )}
 
@@ -899,7 +1322,7 @@ export function ChatModal({
                   <div ref={messagesEndRef} />
                 </div>
 
-                {/* Composer with 3-second cooldown bar */}
+                {/* Composer with image preview, picker & 3-second cooldown bar */}
                 <div className="shrink-0 relative border-t pencil-divider surface-subtle">
                   {cooldownMs > 0 && (
                     <div
@@ -907,7 +1330,51 @@ export function ChatModal({
                       style={{ width: `${cooldownPct}%` }}
                     />
                   )}
-                  <form onSubmit={handleSend} className="p-3 sm:p-3.5 flex items-center gap-2.5">
+
+                  {/* Pending image preview chip */}
+                  <AnimatePresence>
+                    {(pendingImage || isCompressingImage) && (
+                      <motion.div
+                        initial={{ opacity: 0, y: 6 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: 6 }}
+                        transition={{ duration: 0.15 }}
+                        className="px-3 sm:px-3.5 pt-2.5 flex items-center gap-2"
+                      >
+                        {isCompressingImage ? (
+                          <div className="px-3 py-2 rounded-xl surface-row border pencil-divider text-xs pencil-text-muted">
+                            Đang xử lý ảnh...
+                          </div>
+                        ) : pendingImage ? (
+                          <div className="relative inline-block rounded-xl overflow-hidden border pencil-divider surface-row p-1">
+                            <img
+                              src={pendingImage}
+                              alt="Ảnh xem trước"
+                              className="h-20 w-auto max-w-[180px] rounded-lg object-cover block"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setPendingImage(null)}
+                              aria-label="Xóa ảnh đính kèm"
+                              className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/70 text-white flex items-center justify-center cursor-pointer hover:bg-black/90 transition"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : null}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+
+                  <form
+                    onSubmit={handleSend}
+                    onPaste={(e) => {
+                      if (handlePasteImage(e.clipboardData?.items)) {
+                        e.preventDefault();
+                      }
+                    }}
+                    className="p-3 sm:p-3.5 flex items-center gap-2.5"
+                  >
                     <input
                       ref={inputRef}
                       type="text"
@@ -919,13 +1386,13 @@ export function ChatModal({
                           ? `Đợi ${cooldownLeftSec}s để gửi tiếp...`
                           : isDm
                             ? `Nhắn riêng cho ${activeTarget.recipientName}...`
-                            : `Nhắn vào Nhóm Lớp ${CLASS_NAME}...`
+                            : `Nhắn vào ${activeGroupDisplayName}...`
                       }
-                      className="flex-1 px-4 py-2.5 pencil-input text-sm sm:text-base focus:outline-none"
+                      className="flex-1 px-4 py-2.5 pencil-input text-sm sm:text-base focus:outline-none min-w-0"
                     />
                     <button
                       type="submit"
-                      disabled={!draftText.trim() || isSending || cooldownLeftSec > 0}
+                      disabled={!canSend}
                       className="min-w-[46px] sm:min-w-[82px] px-3.5 sm:px-4 py-2.5 pencil-btn pencil-btn-primary font-semibold text-sm flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0 tabular-nums"
                       title={
                         cooldownLeftSec > 0
@@ -974,21 +1441,37 @@ export function ChatModal({
                         key={item.id}
                         initial={{ opacity: 0, y: 6 }}
                         animate={{ opacity: 1, y: 0 }}
-                        className="surface-row border pencil-divider-subtle rounded-xl p-3.5 space-y-1.5 text-sm"
+                        className="surface-row border pencil-divider-subtle rounded-xl p-3.5 space-y-2 text-sm"
                       >
                         <div className="flex items-center justify-between gap-2 text-xs pencil-text-muted">
                           <span className="font-semibold truncate">
                             {isDm
                               ? `${item.senderName} → ${item.recipientName}`
-                              : `${item.senderName} · Nhóm Lớp ${CLASS_NAME}`}
+                              : `${item.senderName} · ${activeGroupDisplayName}`}
                           </span>
                           <span className="tabular-nums shrink-0">
                             {formatDateTime(item.recalledAtMs)}
                           </span>
                         </div>
-                        <p className="font-medium break-words leading-snug">
-                          <ProfanityText text={item.originalText} />
-                        </p>
+                        {item.originalImageData && (
+                          <button
+                            type="button"
+                            onClick={() => setLightboxImage(item.originalImageData || null)}
+                            className="block cursor-zoom-in rounded-lg overflow-hidden"
+                            aria-label="Xem ảnh phóng to"
+                          >
+                            <img
+                              src={item.originalImageData}
+                              alt="Ảnh đã thu hồi"
+                              className="max-h-48 w-auto max-w-full rounded-lg object-contain block"
+                            />
+                          </button>
+                        )}
+                        {item.originalText && (
+                          <p className="font-medium break-words leading-snug">
+                            <ProfanityText text={item.originalText} />
+                          </p>
+                        )}
                       </motion.div>
                     ))
                   )}
@@ -997,7 +1480,7 @@ export function ChatModal({
             )}
           </AnimatePresence>
 
-          {/* Animated Members Drawer Overlay (inside right Group Chat pane) */}
+          {/* Animated Members Drawer Overlay (inside right Group / Custom Group pane) */}
           <AnimatePresence>
             {showMembersPanel && !isDm && (
               <>
@@ -1022,7 +1505,7 @@ export function ChatModal({
                     <div className="flex items-center gap-2 min-w-0">
                       <Users className="w-4 h-4 shrink-0" />
                       <h4 className="font-bold text-sm sm:text-base truncate">
-                        Thành viên ({CLASS_STUDENTS.length})
+                        Thành viên ({activeGroupMembers.length})
                       </h4>
                     </div>
                     <button
@@ -1055,30 +1538,27 @@ export function ChatModal({
                         Không tìm thấy thành viên phù hợp.
                       </p>
                     ) : (
-                      filteredMembers.map((student) => {
-                        const studentSlug = toSafeSlug(student.name);
-                        const isSelf = studentSlug === mySlug;
-                        const dmId = isSelf ? null : getDmChannelId(currentUserName, student.name);
+                      filteredMembers.map((member) => {
+                        const isSelf = member.slug === mySlug;
+                        const dmId = isSelf ? null : getDmChannelId(currentUserName, member.name);
                         const unreadCount = dmId ? unreadByChannel[dmId] || 0 : 0;
 
                         return (
                           <div
-                            key={student.stt}
+                            key={member.slug}
                             className="flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl surface-hover transition"
                           >
                             <div className="flex items-center gap-2.5 min-w-0">
                               <div
                                 className={`w-8 h-8 rounded-full border font-bold text-[11px] flex items-center justify-center shrink-0 ${getAvatarTone(
-                                  studentSlug
+                                  member.slug
                                 )}`}
                               >
-                                {getInitials(student.name)}
+                                {getInitials(member.name)}
                               </div>
                               <div className="min-w-0">
-                                <p className="text-sm font-semibold truncate">{student.name}</p>
-                                <p className="text-[11px] pencil-text-muted">
-                                  {isSelf ? 'Bạn' : `STT ${student.stt}`}
-                                </p>
+                                <p className="text-sm font-semibold truncate">{member.name}</p>
+                                <p className="text-[11px] pencil-text-muted">{member.subtitle}</p>
                               </div>
                             </div>
 
@@ -1087,9 +1567,9 @@ export function ChatModal({
                                 type="button"
                                 whileTap={{ scale: 0.9 }}
                                 whileHover={{ scale: 1.06 }}
-                                onClick={() => openDmWith(student.name)}
-                                aria-label={`Nhắn tin riêng cho ${student.name}`}
-                                title={`Nhắn tin riêng cho ${student.name}`}
+                                onClick={() => openDmWith(member.name)}
+                                aria-label={`Nhắn tin riêng cho ${member.name}`}
+                                title={`Nhắn tin riêng cho ${member.name}`}
                                 className="relative w-9 h-9 rounded-xl badge-accent flex items-center justify-center cursor-pointer shrink-0 hover:opacity-90 transition"
                               >
                                 <MessageCircle className="w-4 h-4" />
@@ -1110,6 +1590,196 @@ export function ChatModal({
             )}
           </AnimatePresence>
         </section>
+
+        {/* Animated Create Custom Private Group Modal */}
+        <AnimatePresence>
+          {showCreateGroupModal && (
+            <motion.div
+              key="create-group-overlay"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              onClick={() => !isCreatingGroup && setShowCreateGroupModal(false)}
+              className="absolute inset-0 z-40 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-5"
+            >
+              <motion.form
+                initial={{ opacity: 0, scale: 0.94, y: 12 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.94, y: 10 }}
+                transition={{ type: 'spring', stiffness: 420, damping: 32, mass: 0.85 }}
+                onClick={(e) => e.stopPropagation()}
+                onSubmit={handleCreateCustomGroup}
+                className="pencil-box max-w-md w-full max-h-[82vh] flex flex-col overflow-hidden shadow-2xl"
+              >
+                <div className="shrink-0 px-5 py-4 border-b pencil-divider surface-header flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <UserPlus className="w-5 h-5 shrink-0" />
+                    <h4 className="font-bold text-base truncate">Tạo nhóm chat riêng</h4>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isCreatingGroup}
+                    onClick={() => setShowCreateGroupModal(false)}
+                    aria-label="Đóng"
+                    className="w-8 h-8 rounded-lg surface-row surface-hover flex items-center justify-center cursor-pointer disabled:opacity-50"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="shrink-0 p-4 space-y-3 border-b pencil-divider-subtle">
+                  <div className="space-y-1.5">
+                    <label htmlFor="custom-group-name" className="text-xs font-semibold pencil-text-muted">
+                      Tên nhóm
+                    </label>
+                    <input
+                      id="custom-group-name"
+                      ref={groupNameInputRef}
+                      type="text"
+                      maxLength={60}
+                      value={newGroupName}
+                      onChange={(e) => setNewGroupName(e.target.value)}
+                      placeholder="Nhập tên nhóm..."
+                      className="w-full px-3.5 py-2.5 pencil-input text-sm focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="relative">
+                    <Search className="w-4 h-4 pencil-text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={newGroupSearch}
+                      onChange={(e) => setNewGroupSearch(e.target.value)}
+                      placeholder="Tìm thành viên..."
+                      className="w-full pl-9 pr-3 py-2 pencil-input text-sm focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between text-xs pencil-text-muted">
+                    <span>Đã chọn {selectedMemberNames.length} thành viên</span>
+                    {selectedMemberNames.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedMemberNames([])}
+                        className="font-semibold hover:underline cursor-pointer"
+                      >
+                        Bỏ chọn hết
+                      </button>
+                    )}
+                  </div>
+
+                  {createGroupError && (
+                    <div className="p-2.5 rounded-xl status-err text-xs font-semibold">
+                      {createGroupError}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1">
+                  {selectableClassmates.length === 0 ? (
+                    <p className="text-center py-6 text-xs pencil-text-muted italic">
+                      Không tìm thấy thành viên phù hợp.
+                    </p>
+                  ) : (
+                    selectableClassmates.map((student) => {
+                      const slug = toSafeSlug(student.name);
+                      const checked = selectedMemberNames.includes(student.name);
+                      return (
+                        <button
+                          key={student.stt}
+                          type="button"
+                          onClick={() => toggleMemberSelection(student.name)}
+                          className={`w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-xl transition cursor-pointer text-left ${
+                            checked ? 'bg-blue-500/12 ring-1 ring-blue-500/35' : 'surface-hover'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div
+                              className={`w-8 h-8 rounded-full border font-bold text-[11px] flex items-center justify-center shrink-0 ${getAvatarTone(
+                                slug
+                              )}`}
+                            >
+                              {getInitials(student.name)}
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold truncate">{student.name}</p>
+                              <p className="text-[11px] pencil-text-muted">STT {student.stt}</p>
+                            </div>
+                          </div>
+
+                          <div
+                            className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition ${
+                              checked
+                                ? 'bg-blue-500 border-blue-500 text-white'
+                                : 'pencil-divider surface-row'
+                            }`}
+                          >
+                            {checked && <Check className="w-3.5 h-3.5" strokeWidth={3} />}
+                          </div>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+
+                <div className="shrink-0 p-4 border-t pencil-divider surface-subtle flex items-center justify-end gap-2.5">
+                  <button
+                    type="button"
+                    disabled={isCreatingGroup}
+                    onClick={() => setShowCreateGroupModal(false)}
+                    className="px-4 py-2 rounded-xl pencil-btn pencil-btn-secondary text-sm font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    Hủy
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={
+                      isCreatingGroup || !newGroupName.trim() || selectedMemberNames.length < 1
+                    }
+                    className="px-5 py-2 rounded-xl pencil-btn pencil-btn-primary text-sm font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {isCreatingGroup ? 'Đang tạo...' : 'Tạo nhóm'}
+                  </button>
+                </div>
+              </motion.form>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Full-screen Animated Lightbox Image Preview */}
+        <AnimatePresence>
+          {lightboxImage && (
+            <motion.div
+              key="chat-image-lightbox"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              onClick={() => setLightboxImage(null)}
+              className="fixed inset-0 z-[70] bg-black/85 backdrop-blur-xs flex items-center justify-center p-4"
+            >
+              <button
+                type="button"
+                onClick={() => setLightboxImage(null)}
+                aria-label="Đóng xem ảnh"
+                className="absolute top-4 right-4 w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center cursor-pointer transition"
+              >
+                <X className="w-5 h-5" />
+              </button>
+              <motion.img
+                initial={{ opacity: 0, scale: 0.92 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.92 }}
+                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                src={lightboxImage}
+                alt="Xem trước hình ảnh"
+                onClick={(e) => e.stopPropagation()}
+                className="max-w-[94vw] max-h-[88vh] rounded-2xl object-contain shadow-2xl"
+              />
+            </motion.div>
+          )}
+        </AnimatePresence>
       </motion.div>
     </motion.div>
   );
