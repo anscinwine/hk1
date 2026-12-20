@@ -685,6 +685,37 @@ export async function createCustomGroupChat(params: {
   }
 }
 
+function truncateUtf8(str: string, maxBytes: number): string {
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  let result = '';
+  for (const ch of str) {
+    const chBytes = encoder.encode(ch).length;
+    if (bytes + chBytes > maxBytes) break;
+    result += ch;
+    bytes += chBytes;
+  }
+  return result;
+}
+
+const VALID_IMAGE_PREFIXES = [
+  'data:image/jpeg;base64,',
+  'data:image/jpg;base64,',
+  'data:image/png;base64,',
+  'data:image/webp;base64,',
+];
+
+function validateImageDataUrl(raw?: string): string {
+  if (!raw) return '';
+  if (raw.length < 30 || !VALID_IMAGE_PREFIXES.some((p) => raw.startsWith(p))) {
+    throw new Error('Định dạng ảnh không hợp lệ.');
+  }
+  if (raw.length > 260000) {
+    throw new Error('Ảnh quá lớn để gửi, vui lòng chụp vùng nhỏ hơn.');
+  }
+  return raw;
+}
+
 export async function sendChatMessage(params: {
   channelType: ChatChannelType;
   channelId?: string;
@@ -693,12 +724,9 @@ export async function sendChatMessage(params: {
   text: string;
   imageData?: string;
 }): Promise<string> {
-  const cleanText = params.text.trim().slice(0, 1000);
-  const cleanSender = params.senderName.trim().slice(0, 80);
-  const cleanImage =
-    params.imageData && params.imageData.startsWith('data:image/')
-      ? params.imageData.slice(0, 300000)
-      : '';
+  const cleanText = truncateUtf8(params.text.trim(), 980);
+  const cleanSender = truncateUtf8(params.senderName.trim(), 80);
+  const cleanImage = validateImageDataUrl(params.imageData);
 
   if ((!cleanText && !cleanImage) || !cleanSender) {
     throw new Error('Tin nhắn hoặc tên người gửi không hợp lệ.');
@@ -707,7 +735,7 @@ export async function sendChatMessage(params: {
   const senderSlug = toSafeSlug(cleanSender);
   const isDm = params.channelType === 'dm';
   const isCustomGroup = params.channelType === 'custom_group';
-  const cleanRecipient = isDm ? (params.recipientName || '').trim().slice(0, 80) : '';
+  const cleanRecipient = isDm ? truncateUtf8((params.recipientName || '').trim(), 80) : '';
   const recipientSlug = isDm && cleanRecipient ? toSafeSlug(cleanRecipient) : '';
 
   if (isDm && (!cleanRecipient || !recipientSlug)) {
@@ -725,7 +753,7 @@ export async function sendChatMessage(params: {
   }
 
   const nowMs = Date.now();
-  const previewText = (cleanText || '[Hình ảnh]').slice(0, 160);
+  const previewText = truncateUtf8(cleanText || '[Hình ảnh]', 190);
 
   const channelRef = doc(db, CHAT_CHANNELS_COLLECTION, channelId);
   const messageId = `${senderSlug}__${formatReadableTimestamp(nowMs)}`.slice(0, 128);
@@ -866,7 +894,7 @@ export function subscribeToChannelMessages(
   onError?: (err: unknown) => void
 ): Unsubscribe {
   const path = `${CHAT_CHANNELS_COLLECTION}/${channelId}/messages`;
-  const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(80));
+  const q = query(collection(db, path), orderBy('createdAt', 'desc'), limit(30));
   return onSnapshot(
     q,
     (snapshot) => {
@@ -954,7 +982,7 @@ export function subscribeToRecalledMessages(
   const q = query(
     collection(db, RECALLED_MESSAGES_COLLECTION),
     orderBy('recalledAt', 'desc'),
-    limit(60)
+    limit(20)
   );
   return onSnapshot(
     q,

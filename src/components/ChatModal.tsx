@@ -26,7 +26,7 @@ import {
   subscribeToRecalledMessages,
   toSafeSlug,
 } from '../firebase';
-import { ALLOWED_IMAGE_MIME_TYPES, compressImageToDataUrl } from '../utils/imageUtils';
+import { compressImageToDataUrl, isAllowedImageBlob } from '../utils/imageUtils';
 import { splitProfanitySegments } from '../utils/profanityFilter';
 
 export interface ActiveChatTarget {
@@ -280,6 +280,7 @@ export function ChatModal({
 
   const [recalledItems, setRecalledItems] = useState<RecalledMessage[]>([]);
   const [isLoadingRecalled, setIsLoadingRecalled] = useState(false);
+  const [recalledError, setRecalledError] = useState<string | null>(null);
 
   const [draftText, setDraftText] = useState('');
   const [pendingImage, setPendingImage] = useState<string | null>(null);
@@ -414,23 +415,39 @@ export function ChatModal({
   }, []);
 
   const handlePasteImage = useCallback(
-    (items: DataTransferItemList | undefined | null) => {
-      if (!items) return false;
+    (clipboardData: DataTransfer | undefined | null) => {
+      if (!clipboardData) return false;
       let sawUnsupportedFile = false;
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        if (item.kind === 'file') {
-          if (ALLOWED_IMAGE_MIME_TYPES.has(item.type)) {
+
+      const items = clipboardData.items;
+      if (items && items.length > 0) {
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          if (item.kind === 'file') {
             const blob = item.getAsFile();
-            if (blob) {
+            if (blob && isAllowedImageBlob(blob)) {
               void processImageFile(blob);
               return true;
             }
-          } else {
-            sawUnsupportedFile = true;
+            if (blob) {
+              sawUnsupportedFile = true;
+            }
           }
         }
       }
+
+      const files = clipboardData.files;
+      if (files && files.length > 0) {
+        for (let i = 0; i < files.length; i++) {
+          const file = files[i];
+          if (isAllowedImageBlob(file)) {
+            void processImageFile(file);
+            return true;
+          }
+          sawUnsupportedFile = true;
+        }
+      }
+
       if (sawUnsupportedFile) {
         setChatError('Chỉ hỗ trợ dán ảnh chụp màn hình (PNG, JPG, WebP), không hỗ trợ tệp khác.');
         return true;
@@ -450,7 +467,7 @@ export function ChatModal({
       if (activeEl instanceof HTMLInputElement && activeEl !== inputRef.current) {
         return;
       }
-      const handled = handlePasteImage(e.clipboardData?.items);
+      const handled = handlePasteImage(e.clipboardData);
       if (handled) {
         e.preventDefault();
       }
@@ -491,12 +508,25 @@ export function ChatModal({
   useEffect(() => {
     if (!isAdminViewer || activeTab !== 'recalled') return;
     setIsLoadingRecalled(true);
+    setRecalledError(null);
     const unsub = subscribeToRecalledMessages(
       (list) => {
         setRecalledItems(list);
+        setRecalledError(null);
         setIsLoadingRecalled(false);
       },
-      () => {
+      (err) => {
+        const raw = err instanceof Error ? err.message : String(err || '');
+        const lower = raw.toLowerCase();
+        if (lower.includes('quota') || lower.includes('resource-exhausted') || lower.includes('exhausted')) {
+          setRecalledError(
+            'Firebase đã chạm giới hạn lượt đọc miễn phí hôm nay (Quota exceeded). Hãy đợi reset lúc 15:00 giờ VN (nửa đêm Pacific) hoặc nâng cấp gói.'
+          );
+        } else if (lower.includes('permission')) {
+          setRecalledError('Không đủ quyền đọc mục đã thu hồi từ Firebase.');
+        } else {
+          setRecalledError('Không tải được tin nhắn đã thu hồi từ Firebase lúc này.');
+        }
         setIsLoadingRecalled(false);
       }
     );
@@ -727,8 +757,37 @@ export function ChatModal({
       setPendingImage(null);
       onMarkChannelRead(activeChannelId, sentAt);
       inputRef.current?.focus();
-    } catch {
-      setChatError('Không thể gửi tin nhắn lúc này. Vui lòng thử lại.');
+    } catch (err) {
+      console.error('Failed to send chat message:', err);
+      const rawMsg = err instanceof Error ? err.message : '';
+      let parsedErr = rawMsg;
+      try {
+        const parsed = JSON.parse(rawMsg) as { error?: unknown };
+        if (typeof parsed.error === 'string' && parsed.error.trim()) {
+          parsedErr = parsed.error;
+        }
+      } catch {
+        // Not JSON wrapped
+      }
+      const lower = parsedErr.toLowerCase();
+      if (lower.includes('quota') || lower.includes('resource-exhausted') || lower.includes('exhausted')) {
+        setChatError('Firebase đã đạt giới hạn lượt ghi/đọc hôm nay (Quota exceeded). Vui lòng thử lại sau.');
+      } else if (lower.includes('permission')) {
+        setChatError('Không đủ quyền gửi tin nhắn hoặc ảnh lúc này. Vui lòng kiểm tra rules Firebase.');
+      } else if (lower.includes('offline') || lower.includes('unavailable') || lower.includes('network')) {
+        setChatError('Mất kết nối tới Firebase. Vui lòng kiểm tra mạng và thử lại.');
+      } else if (
+        lower.includes('too large') ||
+        lower.includes('exceeds') ||
+        lower.includes('quá lớn') ||
+        lower.includes('invalid')
+      ) {
+        setChatError(parsedErr.includes('Ảnh') ? parsedErr : 'Ảnh hoặc tin nhắn quá lớn/không hợp lệ để gửi.');
+      } else if (parsedErr) {
+        setChatError(`Không thể gửi: ${parsedErr.slice(0, 120)}`);
+      } else {
+        setChatError('Không thể gửi tin nhắn lúc này. Vui lòng thử lại.');
+      }
     } finally {
       setIsSending(false);
     }
@@ -1248,7 +1307,7 @@ export function ChatModal({
                                   <button
                                     type="button"
                                     onClick={() => setLightboxImage(msg.imageData || null)}
-                                    className={`block w-full max-w-[260px] sm:max-w-[320px] cursor-zoom-in overflow-hidden rounded-xl ${
+                                    className={`block w-[220px] sm:w-[280px] max-w-full cursor-zoom-in overflow-hidden rounded-xl bg-black/10 ${
                                       msg.text ? 'mb-2' : ''
                                     }`}
                                     aria-label="Xem ảnh phóng to"
@@ -1258,7 +1317,10 @@ export function ChatModal({
                                       alt="Hình ảnh đính kèm"
                                       decoding="async"
                                       onLoad={handleMessageImageLoad}
-                                      className="block w-full max-h-64 rounded-xl object-contain"
+                                      onError={(e) => {
+                                        e.currentTarget.alt = 'Không thể hiển thị ảnh';
+                                      }}
+                                      className="block w-full h-auto max-h-72 rounded-xl object-contain"
                                     />
                                   </button>
                                 )}
@@ -1369,8 +1431,9 @@ export function ChatModal({
                   <form
                     onSubmit={handleSend}
                     onPaste={(e) => {
-                      if (handlePasteImage(e.clipboardData?.items)) {
+                      if (handlePasteImage(e.clipboardData)) {
                         e.preventDefault();
+                        e.stopPropagation();
                       }
                     }}
                     className="p-3 sm:p-3.5 flex items-center gap-2.5"
@@ -1429,9 +1492,14 @@ export function ChatModal({
                   <strong>recalled_messages</strong> trên Firebase.
                 </div>
                 <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-2.5">
+                  {recalledError && (
+                    <div className="p-3 rounded-xl status-err text-xs sm:text-sm font-semibold text-center">
+                      {recalledError}
+                    </div>
+                  )}
                   {isLoadingRecalled ? (
                     <p className="text-center py-10 text-sm pencil-text-muted">Đang tải...</p>
-                  ) : relevantRecalledItems.length === 0 ? (
+                  ) : recalledError ? null : relevantRecalledItems.length === 0 ? (
                     <div className="pencil-box-muted p-8 text-center text-sm pencil-text-muted italic">
                       Chưa có tin nhắn nào được thu hồi trong cuộc trò chuyện này.
                     </div>

@@ -1,9 +1,23 @@
-export const MAX_IMAGE_DATA_URL_LENGTH = 260000;
+export const MAX_IMAGE_DATA_URL_LENGTH = 160000;
 export const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/png',
   'image/jpeg',
+  'image/jpg',
   'image/webp',
 ]);
+
+const ALLOWED_IMAGE_EXT_RE = /\.(png|jpe?g|webp)$/i;
+
+export function isAllowedImageBlob(file: Blob): boolean {
+  const mime = (file.type || '').toLowerCase().trim();
+  if (ALLOWED_IMAGE_MIME_TYPES.has(mime)) {
+    return true;
+  }
+  if (!mime && 'name' in file && typeof (file as File).name === 'string') {
+    return ALLOWED_IMAGE_EXT_RE.test((file as File).name.trim());
+  }
+  return false;
+}
 
 function readFileAsDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -23,7 +37,13 @@ function readFileAsDataUrl(file: Blob): Promise<string> {
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () => resolve(img);
+    img.onload = () => {
+      if (img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+        reject(new Error('Ảnh không hợp lệ hoặc bị hỏng.'));
+        return;
+      }
+      resolve(img);
+    };
     img.onerror = () => reject(new Error('Không thể tải ảnh.'));
     img.src = src;
   });
@@ -31,10 +51,11 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 
 /**
  * Resize and compress a pasted screenshot/image into a compact JPEG Data URL
- * strictly under MAX_IMAGE_DATA_URL_LENGTH so it fits safely inside Firestore.
+ * strictly under MAX_IMAGE_DATA_URL_LENGTH so it fits safely inside Firestore
+ * and syncs quickly across clients.
  */
 export async function compressImageToDataUrl(file: Blob): Promise<string> {
-  if (!ALLOWED_IMAGE_MIME_TYPES.has(file.type)) {
+  if (!isAllowedImageBlob(file)) {
     throw new Error('Chỉ hỗ trợ định dạng ảnh chụp màn hình (PNG, JPG, WebP).');
   }
 
@@ -42,10 +63,12 @@ export async function compressImageToDataUrl(file: Blob): Promise<string> {
   const img = await loadImage(rawDataUrl);
 
   const attempts: Array<{ maxDim: number; quality: number }> = [
-    { maxDim: 960, quality: 0.72 },
-    { maxDim: 800, quality: 0.62 },
-    { maxDim: 640, quality: 0.52 },
-    { maxDim: 480, quality: 0.42 },
+    { maxDim: 960, quality: 0.68 },
+    { maxDim: 800, quality: 0.58 },
+    { maxDim: 640, quality: 0.5 },
+    { maxDim: 520, quality: 0.42 },
+    { maxDim: 420, quality: 0.36 },
+    { maxDim: 320, quality: 0.3 },
   ];
 
   const canvas = document.createElement('canvas');
@@ -54,10 +77,13 @@ export async function compressImageToDataUrl(file: Blob): Promise<string> {
     throw new Error('Trình duyệt không hỗ trợ xử lý hình ảnh.');
   }
 
+  const srcW = img.naturalWidth || img.width;
+  const srcH = img.naturalHeight || img.height;
+
   for (const { maxDim, quality } of attempts) {
-    const scale = Math.min(1, maxDim / Math.max(img.width, img.height, 1));
-    const width = Math.max(1, Math.round(img.width * scale));
-    const height = Math.max(1, Math.round(img.height * scale));
+    const scale = Math.min(1, maxDim / Math.max(srcW, srcH, 1));
+    const width = Math.max(1, Math.round(srcW * scale));
+    const height = Math.max(1, Math.round(srcH * scale));
     canvas.width = width;
     canvas.height = height;
 
@@ -67,10 +93,14 @@ export async function compressImageToDataUrl(file: Blob): Promise<string> {
     ctx.drawImage(img, 0, 0, width, height);
 
     const dataUrl = canvas.toDataURL('image/jpeg', quality);
-    if (dataUrl.length <= MAX_IMAGE_DATA_URL_LENGTH) {
+    if (
+      dataUrl.startsWith('data:image/jpeg;base64,') &&
+      dataUrl.length >= 30 &&
+      dataUrl.length <= MAX_IMAGE_DATA_URL_LENGTH
+    ) {
       return dataUrl;
     }
   }
 
-  throw new Error('Ảnh quá lớn, vui lòng chọn ảnh nhỏ hơn.');
+  throw new Error('Ảnh quá lớn, vui lòng chụp vùng nhỏ hơn.');
 }

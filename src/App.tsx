@@ -61,9 +61,7 @@ import {
 
 type DifficultyLevel = 'easy' | 'medium' | 'hard';
 
-const LOCKED_HARD_SUBJECT_IDS = new Set<SubjectData['id']>(['vat-li', 'hoa-hoc', 'sinh-hoc']);
-const isLockedHardSubject = (subjectId: SubjectData['id']) =>
-  LOCKED_HARD_SUBJECT_IDS.has(subjectId);
+const isLockedHardSubject = (_subjectId: SubjectData['id']) => true;
 type ThemeMode = 'dark' | 'light';
 
 function lerpColor(a: [number, number, number], b: [number, number, number], t: number): string {
@@ -161,9 +159,18 @@ function buildQuizQuestions(sourceQuestions: Question[], level: DifficultyLevel)
       };
     }
     if (q.type === 'true-false' && q.subQuestions) {
+      const hasLetterPrefixes = q.subQuestions.every((sq) => /^[a-d]\)\s+/i.test(sq.text.trim()));
+      const shuffledSubs = shuffleArray(q.subQuestions).map((sq, idx) => {
+        if (!hasLetterPrefixes) return sq;
+        const stripped = sq.text.trim().replace(/^[a-d]\)\s+/i, '');
+        return {
+          ...sq,
+          text: `${String.fromCharCode(97 + idx)}) ${stripped}`,
+        };
+      });
       return {
         ...q,
-        subQuestions: shuffleArray(q.subQuestions),
+        subQuestions: shuffledSubs,
       };
     }
     return q;
@@ -673,6 +680,8 @@ function QuizApp() {
   const [isMigratingLegacy, setIsMigratingLegacy] = useState(false);
   const [migrationMessage, setMigrationMessage] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [submitWarning, setSubmitWarning] = useState<string | null>(null);
+  const [isPreviewResult, setIsPreviewResult] = useState(false);
 
   // Pen writing effect for title when user is not logged in
   useEffect(() => {
@@ -766,6 +775,8 @@ function QuizApp() {
     setShowChatModal(false);
     setChatTarget(null);
     setActiveChatChannelId(null);
+    setMessagesByChannel({});
+    setLoadingByChannel({});
     setSelectedStudentHistoryName(null);
     setShowExitConfirm(false);
     setShowNameSuggestions(false);
@@ -912,28 +923,19 @@ function QuizApp() {
     [mySlug]
   );
 
+  // Only subscribe to messages of the currently open chat channel to avoid burning
+  // Firestore read/realtime quota on image-heavy message collections in the background.
   const desiredChannelIdsKey = useMemo(() => {
-    if (!mySlug) return '';
-    const ids = new Set<string>([GROUP_CHANNEL_ID]);
-    for (const ch of myDmChannels) {
-      ids.add(ch.channelId);
-    }
-    for (const ch of myCustomGroups) {
-      ids.add(ch.channelId);
-    }
-    if (activeChatChannelId) {
-      ids.add(activeChatChannelId);
-    }
-    return Array.from(ids).sort().join('|');
-  }, [mySlug, myDmChannels, myCustomGroups, activeChatChannelId]);
+    if (!mySlug || !showChatModal) return '';
+    return activeChatChannelId || GROUP_CHANNEL_ID;
+  }, [mySlug, showChatModal, activeChatChannelId]);
 
-  // Maintain persistent realtime message subscriptions per active/relevant channel
+  // Maintain realtime message subscription only for the active chat channel
   useEffect(() => {
     const map = channelUnsubsRef.current;
     if (!desiredChannelIdsKey) {
       map.forEach((unsub) => unsub());
       map.clear();
-      setMessagesByChannel({});
       setLoadingByChannel({});
       return;
     }
@@ -975,11 +977,15 @@ function QuizApp() {
     };
   }, []);
 
-  // Compute exact unread message counts per channel and total
+  // Compute unread counts from loaded messages when available, or lightweight channel metadata otherwise
   const unreadByChannel = useMemo(() => {
     const counts: Record<string, number> = {};
     if (!mySlug) return counts;
     const baselineMs = lastReadMap.__init || 0;
+    const channelMetaById = new Map<string, ChatChannel>();
+    for (const ch of chatChannels) {
+      channelMetaById.set(ch.channelId, ch);
+    }
     const ids = [
       GROUP_CHANNEL_ID,
       ...myDmChannels.map((c) => c.channelId),
@@ -991,18 +997,29 @@ function QuizApp() {
         continue;
       }
       const cutoff = Math.max(lastReadMap[id] || 0, baselineMs);
-      const msgs = messagesByChannel[id] || [];
-      let n = 0;
-      for (const m of msgs) {
-        if (!m.isRecalled && m.senderSlug !== mySlug && m.createdAtMs > cutoff) {
-          n += 1;
+      const msgs = messagesByChannel[id];
+      if (msgs && msgs.length > 0) {
+        let n = 0;
+        for (const m of msgs) {
+          if (!m.isRecalled && m.senderSlug !== mySlug && m.createdAtMs > cutoff) {
+            n += 1;
+          }
+        }
+        counts[id] = n;
+      } else {
+        const meta = channelMetaById.get(id);
+        const lastSenderSlug = meta?.lastSenderName ? toSafeSlug(meta.lastSenderName) : '';
+        if (meta && meta.lastMessageAtMs > cutoff && lastSenderSlug !== mySlug) {
+          counts[id] = 1;
+        } else {
+          counts[id] = 0;
         }
       }
-      counts[id] = n;
     }
     return counts;
   }, [
     mySlug,
+    chatChannels,
     myDmChannels,
     myCustomGroups,
     messagesByChannel,
@@ -1100,15 +1117,14 @@ function QuizApp() {
 
   const handleSelectSubject = (subject: SubjectData) => {
     setSelectedSubject(subject);
-    setDifficultyValue(isLockedHardSubject(subject.id) ? 100 : 0);
+    setDifficultyValue(0);
     setDifficultyLockAlert(false);
     setShowKnowledgeModal(true);
   };
 
   const handleStartQuiz = () => {
     if (!selectedSubject) return;
-    const isHardLocked = isLockedHardSubject(selectedSubject.id);
-    const effectiveValue = isHardLocked ? 100 : difficultyValue;
+    const effectiveValue = difficultyValue;
     const meta = getDifficultyMeta(effectiveValue);
     setChosenDifficulty({ label: meta.label, value: effectiveValue });
     const qs = buildQuizQuestions(selectedSubject.questions, meta.level);
@@ -1116,6 +1132,8 @@ function QuizApp() {
     setCurrentIndex(0);
     setUserAnswers({});
     setSaveStatus('idle');
+    setSubmitWarning(null);
+    setIsPreviewResult(false);
     setShowExitConfirm(false);
     setDifficultyLockAlert(false);
     setTimeLeft(Math.round(selectedSubject.durationMinutes * 60));
@@ -1124,11 +1142,31 @@ function QuizApp() {
     setTestState('testing');
   };
 
+
+
+  const isQuestionAnswered = useCallback(
+    (q: Question, answers: Record<number, any>): boolean => {
+      const val = answers[q.id];
+      if (q.type === 'multiple-choice') {
+        return val !== undefined;
+      }
+      if (q.type === 'true-false' && q.subQuestions && q.subQuestions.length > 0) {
+        const subAns = val || {};
+        return q.subQuestions.every((sq) => subAns[sq.id] !== undefined);
+      }
+      return val !== undefined;
+    },
+    []
+  );
+
   const handleAnswerChange = (questionId: number, answer: any) => {
     setUserAnswers((prev) => ({
       ...prev,
       [questionId]: answer,
     }));
+    if (submitWarning) {
+      setSubmitWarning(null);
+    }
   };
 
   const calculateScore = useCallback(
@@ -1153,6 +1191,8 @@ function QuizApp() {
 
   const handleSubmitTest = useCallback(async () => {
     setShowExitConfirm(false);
+    setSubmitWarning(null);
+    setIsPreviewResult(false);
     setTestState('result');
     const score = calculateScore(currentQuestions, userAnswers);
     const timeSpent = Math.max(0, Math.round((Date.now() - testStartTime) / 1000));
@@ -1180,6 +1220,30 @@ function QuizApp() {
     }
   }, [calculateScore, chosenDifficulty, currentQuestions, loadLeaderboard, selectedSubject, testStartTime, user, userAnswers]);
 
+  const handleManualSubmitTest = useCallback(() => {
+    const unansweredIndices: number[] = [];
+    currentQuestions.forEach((q, idx) => {
+      if (!isQuestionAnswered(q, userAnswers)) {
+        unansweredIndices.push(idx);
+      }
+    });
+
+    if (unansweredIndices.length > 0) {
+      const previewList = unansweredIndices
+        .slice(0, 5)
+        .map((idx) => idx + 1)
+        .join(', ');
+      const suffix = unansweredIndices.length > 5 ? ', ...' : '';
+      setSubmitWarning(
+        `Bạn phải làm đủ tất cả các câu trước khi nộp bài. Còn ${unansweredIndices.length} câu chưa hoàn thành (Câu ${previewList}${suffix}).`
+      );
+      setCurrentIndex(unansweredIndices[0]);
+      return;
+    }
+
+    void handleSubmitTest();
+  }, [currentQuestions, handleSubmitTest, isQuestionAnswered, userAnswers]);
+
   const submitRef = useRef(handleSubmitTest);
   useEffect(() => {
     submitRef.current = handleSubmitTest;
@@ -1203,6 +1267,8 @@ function QuizApp() {
 
   const handleConfirmExit = () => {
     setShowExitConfirm(false);
+    setSubmitWarning(null);
+    setIsPreviewResult(false);
     setTestState('idle');
     setSelectedSubject(null);
     setSaveStatus('idle');
@@ -1429,44 +1495,9 @@ function QuizApp() {
               {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
 
-            <button
-              type="button"
-              onClick={handleHeaderChatClick}
-              aria-label="Đoạn chat"
-              title="Đoạn chat"
-              className={`relative w-9 h-9 pencil-btn flex items-center justify-center cursor-pointer ${
-                showChatModal ? 'pencil-btn-primary' : 'pencil-btn-secondary'
-              }`}
-            >
-              <MessageCircle className="w-4 h-4" />
-              <AnimatePresence>
-                {totalUnreadCount > 0 && (
-                  <motion.span
-                    key={`total-badge-${totalUnreadCount}`}
-                    initial={{ scale: 0.4, opacity: 0 }}
-                    animate={{ scale: 1, opacity: 1 }}
-                    exit={{ scale: 0.4, opacity: 0 }}
-                    transition={{ type: 'spring', stiffness: 520, damping: 24 }}
-                    className="absolute -top-1.5 -right-1.5 min-w-[19px] h-[19px] px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center shadow-md tabular-nums pointer-events-none"
-                  >
-                    {totalUnreadCount > 99 ? '99+' : totalUnreadCount}
-                  </motion.span>
-                )}
-              </AnimatePresence>
-            </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setShowLeaderboardModal(true);
-                loadLeaderboard();
-              }}
-              aria-label="Bảng xếp hạng và tiến độ lớp"
-              title="Bảng xếp hạng & tiến độ lớp"
-              className="w-9 h-9 pencil-btn pencil-btn-primary flex items-center justify-center cursor-pointer"
-            >
-              <BarChart3 className="w-4 h-4" />
-            </button>
+
+
           </div>
         </div>
       </header>
@@ -1549,442 +1580,7 @@ function QuizApp() {
         )}
         </AnimatePresence>
 
-        {/* Class Progress & Leaderboard Modal (4 subject tabs) */}
-        <AnimatePresence>
-        {showLeaderboardModal && (() => {
-          const totalStudents = CLASS_STUDENTS.length;
-          const activeSub =
-            EXAM_SUBJECTS.find((s) => s.id === activeLeaderboardTab) || EXAM_SUBJECTS[0];
 
-          const getSubjectStats = (sub: SubjectData) => {
-            const subEntries = leaderboard.filter((item) => item.subjectId === sub.id);
-            const bestByNormalizedName = new Map<string, LeaderboardEntry>();
-            for (const entry of subEntries) {
-              const key = normalizeVietnameseName(entry.userName);
-              const existing = bestByNormalizedName.get(key);
-              if (
-                !existing ||
-                entry.score > existing.score ||
-                (entry.score === existing.score &&
-                  entry.timeSpentSeconds < existing.timeSpentSeconds)
-              ) {
-                bestByNormalizedName.set(key, entry);
-              }
-            }
-
-            const rosterKeys = new Set<string>();
-            const completed: { stt: number; name: string; entry: LeaderboardEntry }[] = [];
-            const incomplete: { stt: number; name: string }[] = [];
-
-            for (const student of CLASS_STUDENTS) {
-              const key = normalizeVietnameseName(student.name);
-              rosterKeys.add(key);
-              const match = bestByNormalizedName.get(key);
-              if (match) {
-                completed.push({ stt: student.stt, name: student.name, entry: match });
-              } else {
-                incomplete.push({ stt: student.stt, name: student.name });
-              }
-            }
-
-            completed.sort(
-              (a, b) =>
-                b.entry.score - a.entry.score ||
-                a.entry.timeSpentSeconds - b.entry.timeSpentSeconds
-            );
-
-            const otherEntries = Array.from(bestByNormalizedName.entries())
-              .filter(([key]) => !rosterKeys.has(key))
-              .map(([, entry]) => entry)
-              .sort((a, b) => b.score - a.score || a.timeSpentSeconds - b.timeSpentSeconds);
-
-            return { completed, incomplete, otherEntries };
-          };
-
-          const activeStats = getSubjectStats(activeSub);
-          const completedCount = activeStats.completed.length;
-          const incompleteCount = activeStats.incomplete.length;
-          const completionPct =
-            totalStudents > 0 ? Math.round((completedCount / totalStudents) * 100) : 0;
-
-          return (
-            <motion.div
-              key="leaderboard-modal"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.18 }}
-              onClick={() => setShowLeaderboardModal(false)}
-              className="fixed inset-0 z-50 theme-backdrop backdrop-blur-xs flex items-center justify-center p-4"
-            >
-              <motion.div
-                initial={{ opacity: 0, scale: 0.92, y: 18 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.92, y: 14 }}
-                transition={{ type: 'spring', stiffness: 420, damping: 32, mass: 0.85 }}
-                onClick={(e) => e.stopPropagation()}
-                className="pencil-box max-w-5xl w-full max-h-[90vh] flex flex-col overflow-hidden"
-              >
-                <div className="shrink-0 p-5 sm:px-6 flex flex-wrap items-center justify-between gap-3 border-b pencil-divider surface-header">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <BarChart3 className="w-6 h-6 shrink-0" />
-                    <h3 className="text-lg sm:text-xl font-bold truncate">
-                      Bảng Tiến Độ & Xếp Hạng Lớp {CLASS_NAME}
-                    </h3>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {isAdminViewer && hasLegacyEntries && (
-                      <button
-                        type="button"
-                        disabled={isMigratingLegacy}
-                        onClick={handleMigrateLegacy}
-                        className="px-3 py-2 rounded-xl pencil-btn pencil-btn-secondary text-xs font-semibold cursor-pointer disabled:opacity-50"
-                      >
-                        {isMigratingLegacy ? 'Đang gom dữ liệu...' : 'Gom sang students'}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setShowLeaderboardModal(false)}
-                      aria-label="Đóng"
-                      className="w-9 h-9 badge-accent font-bold rounded-xl flex items-center justify-center cursor-pointer hover:opacity-85 transition shrink-0"
-                    >
-                      <X className="w-5 h-5" />
-                    </button>
-                  </div>
-                </div>
-                {isAdminViewer && migrationMessage && (
-                  <div className="shrink-0 px-5 sm:px-6 py-2.5 border-b pencil-divider-subtle status-ok text-xs font-semibold">
-                    {migrationMessage}
-                  </div>
-                )}
-
-                {/* 7 Subject Tabs */}
-                <div className="shrink-0 px-4 sm:px-6 py-3 border-b pencil-divider-subtle surface-subtle">
-                  <div className="flex flex-wrap gap-2">
-                    {EXAM_SUBJECTS.map((sub) => {
-                      const stats = getSubjectStats(sub);
-                      const isActive = sub.id === activeSub.id;
-                      const shortName = sub.id === 'gdcd' ? 'GDCD 8' : sub.name;
-                      return (
-                        <button
-                          key={sub.id}
-                          type="button"
-                          onClick={() => setActiveLeaderboardTab(sub.id)}
-                          className={`flex-1 min-w-[130px] px-3 py-2.5 rounded-xl font-semibold text-sm flex items-center justify-between gap-2 transition cursor-pointer border ${
-                            isActive
-                              ? 'badge-accent border-transparent'
-                              : 'surface-row pencil-text-muted pencil-divider surface-hover'
-                          }`}
-                        >
-                          <span className="truncate">{shortName}</span>
-                          <span
-                            className={`px-2 py-0.5 rounded-full text-xs font-semibold shrink-0 ${
-                              isActive
-                                ? 'bg-current/15'
-                                : 'track-bg'
-                            }`}
-                          >
-                            {stats.completed.length}/{totalStudents}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="p-5 sm:p-6 overflow-y-auto flex-1 min-h-0 space-y-6">
-                  {isLoadingLeaderboard ? (
-                    <p className="text-center py-12 pencil-text-muted font-semibold text-base">
-                      Đang tải dữ liệu lớp...
-                    </p>
-                  ) : leaderboardError ? (
-                    <div className="text-center py-10 space-y-4">
-                      <p className="font-semibold text-base">{leaderboardError}</p>
-                      <button
-                        type="button"
-                        onClick={loadLeaderboard}
-                        className="px-6 py-2.5 pencil-btn pencil-btn-primary font-semibold cursor-pointer"
-                      >
-                        Thử lại
-                      </button>
-                    </div>
-                  ) : (
-                    <>
-                      {/* Subject Completion Summary */}
-                      <div className="pencil-box-muted p-4 sm:p-5 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                          <div>
-                            <h4 className="font-bold text-lg">{activeSub.name}</h4>
-                            <p className="text-sm pencil-text-muted">
-                              Tổng số: {activeSub.questions.length} câu hỏi
-                            </p>
-                          </div>
-                          <div className="flex items-center gap-2.5 text-sm font-semibold">
-                            <span className="px-3 py-1.5 rounded-lg status-ok">
-                              Đã xong: {completedCount}/{totalStudents}
-                            </span>
-                            <span className="px-3 py-1.5 rounded-lg status-err">
-                              Chưa xong: {incompleteCount}/{totalStudents}
-                            </span>
-                          </div>
-                        </div>
-                        <div className="w-full h-2.5 rounded-full track-bg overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-green-500 transition-all duration-300"
-                            style={{ width: `${completionPct}%` }}
-                          />
-                        </div>
-                      </div>
-
-                      {/* Completed Students Table */}
-                      <div className="space-y-3">
-                        <div className="flex items-center gap-2">
-                          <Trophy className="w-5 h-5 text-ok" />
-                          <h5 className="font-bold text-base">
-                            Học sinh đã hoàn thành ({completedCount}/{totalStudents})
-                          </h5>
-                        </div>
-
-                        {activeStats.completed.length === 0 ? (
-                          <div className="pencil-box-muted p-6 text-center text-sm pencil-text-muted italic">
-                            Chưa có học sinh nào trong lớp hoàn thành môn {activeSub.name}.
-                          </div>
-                        ) : (
-                          <div className="surface-table">
-                            <div className="overflow-x-auto">
-                              <table className="w-full text-sm border-collapse">
-                                <thead>
-                                  <tr className="surface-thead border-b pencil-divider text-left">
-                                    <th className="px-3.5 py-2.5 font-semibold w-14 text-center">Hạng</th>
-                                    <th className="px-3.5 py-2.5 font-semibold w-14 text-center">STT</th>
-                                    <th className="px-3.5 py-2.5 font-semibold">Họ và tên</th>
-                                    <th className="px-3.5 py-2.5 font-semibold text-center text-ok">
-                                      Đúng
-                                    </th>
-                                    <th className="px-3.5 py-2.5 font-semibold text-center text-err">
-                                      Sai
-                                    </th>
-                                    <th className="px-3.5 py-2.5 font-semibold text-right">Thời gian</th>
-                                    {isAdminViewer && (
-                                      <th className="px-3.5 py-2.5 font-semibold text-center whitespace-nowrap">Thao tác</th>
-                                    )}
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {activeStats.completed.map((row, idx) => {
-                                    const wrongCount = Math.max(
-                                      0,
-                                      row.entry.total - row.entry.score
-                                    );
-                                    return (
-                                      <tr
-                                        key={row.stt}
-                                        className={`border-b pencil-divider-subtle last:border-b-0 ${
-                                          idx % 2 === 0 ? 'surface-row' : 'surface-row-alt'
-                                        }`}
-                                      >
-                                        <td className="px-3.5 py-2.5 text-center font-bold">
-                                          {idx + 1}
-                                        </td>
-                                        <td className="px-3.5 py-2.5 text-center pencil-text-muted">
-                                          {row.stt}
-                                        </td>
-                                        <td className="px-3.5 py-2.5 font-semibold">{row.name}</td>
-                                        <td className="px-3.5 py-2.5 text-center font-semibold text-ok">
-                                          {row.entry.score} câu
-                                        </td>
-                                        <td className="px-3.5 py-2.5 text-center font-semibold text-err">
-                                          {wrongCount} câu
-                                        </td>
-                                        <td className="px-3.5 py-2.5 text-right font-mono pencil-text-muted">
-                                          {formatTime(row.entry.timeSpentSeconds)}
-                                        </td>
-                                        {isAdminViewer && (
-                                          <td className="px-3.5 py-2.5 text-center">
-                                            <button
-                                              type="button"
-                                              onClick={() => setSelectedStudentHistoryName(row.name)}
-                                              className="p-1.5 rounded-lg pencil-btn pencil-btn-secondary hover:badge-accent cursor-pointer inline-flex items-center justify-center"
-                                              title="Xem lịch sử làm bài"
-                                            >
-                                              <MoreVertical className="w-4 h-4" />
-                                            </button>
-                                          </td>
-                                        )}
-                                      </tr>
-                                    );
-                                  })}
-                                </tbody>
-                              </table>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Incomplete Students Table */}
-                      <div className="space-y-3">
-                        <div className="flex items-center gap-2">
-                          <Clock className="w-5 h-5 text-err" />
-                          <h5 className="font-bold text-base">
-                            Học sinh chưa hoàn thành ({incompleteCount}/{totalStudents})
-                          </h5>
-                        </div>
-
-                        {activeStats.incomplete.length === 0 ? (
-                          <div className="pencil-box-muted p-6 text-center text-sm font-semibold text-ok">
-                            Cả lớp đã hoàn thành môn {activeSub.name}!
-                          </div>
-                        ) : (
-                          <div className="surface-table">
-                            <div className="overflow-x-auto">
-                              <table className="w-full text-sm border-collapse">
-                                <thead>
-                                  <tr className="surface-thead border-b pencil-divider text-left">
-                                    <th className="px-3.5 py-2.5 font-semibold w-14 text-center">STT</th>
-                                    <th className="px-3.5 py-2.5 font-semibold">Họ và tên</th>
-                                    <th className="px-3.5 py-2.5 font-semibold text-center text-ok">
-                                      Đúng
-                                    </th>
-                                    <th className="px-3.5 py-2.5 font-semibold text-center text-err">
-                                      Sai
-                                    </th>
-                                    <th className="px-3.5 py-2.5 font-semibold text-right">Trạng thái</th>
-                                    {isAdminViewer && (
-                                      <th className="px-3.5 py-2.5 font-semibold text-center whitespace-nowrap">Thao tác</th>
-                                    )}
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {activeStats.incomplete.map((student, idx) => (
-                                    <tr
-                                      key={student.stt}
-                                      className={`border-b pencil-divider-subtle last:border-b-0 ${
-                                        idx % 2 === 0 ? 'surface-row' : 'surface-row-alt'
-                                      }`}
-                                    >
-                                      <td className="px-3.5 py-2.5 text-center pencil-text-muted">
-                                        {student.stt}
-                                      </td>
-                                      <td className="px-3.5 py-2.5 font-medium">{student.name}</td>
-                                      <td className="px-3.5 py-2.5 text-center pencil-text-muted">
-                                        0 câu
-                                      </td>
-                                      <td className="px-3.5 py-2.5 text-center pencil-text-muted">
-                                        0 câu
-                                      </td>
-                                      <td className="px-3.5 py-2.5 text-right text-err font-semibold">
-                                        Chưa làm
-                                      </td>
-                                      {isAdminViewer && (
-                                        <td className="px-3.5 py-2.5 text-center">
-                                          <button
-                                            type="button"
-                                            onClick={() => setSelectedStudentHistoryName(student.name)}
-                                            className="p-1.5 rounded-lg pencil-btn pencil-btn-secondary hover:badge-accent cursor-pointer inline-flex items-center justify-center"
-                                            title="Xem lịch sử làm bài"
-                                          >
-                                            <MoreVertical className="w-4 h-4" />
-                                          </button>
-                                        </td>
-                                      )}
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Other entries outside official class roster */}
-                      {activeStats.otherEntries.length > 0 && (
-                        <div className="space-y-3 pt-2">
-                          <h5 className="font-semibold text-sm pencil-text-muted">
-                            Lượt làm khác ngoài danh sách lớp ({activeStats.otherEntries.length})
-                          </h5>
-                          <div className="surface-table">
-                            <div className="overflow-x-auto">
-                              <table className="w-full text-sm border-collapse">
-                                <thead>
-                                  <tr className="surface-thead border-b pencil-divider-subtle text-left">
-                                    <th className="px-3.5 py-2 font-semibold">Tên hiển thị</th>
-                                    <th className="px-3.5 py-2 font-semibold text-center text-ok">
-                                      Đúng
-                                    </th>
-                                    <th className="px-3.5 py-2 font-semibold text-center text-err">
-                                      Sai
-                                    </th>
-                                    <th className="px-3.5 py-2 font-semibold text-right">Thời gian</th>
-                                    {isAdminViewer && (
-                                      <th className="px-3.5 py-2 font-semibold text-center whitespace-nowrap">Thao tác</th>
-                                    )}
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {activeStats.otherEntries.map((entry, idx) => (
-                                    <tr
-                                      key={entry.id || idx}
-                                      className={`border-b pencil-divider-subtle last:border-b-0 ${
-                                        idx % 2 === 0 ? 'surface-row' : 'surface-row-alt'
-                                      }`}
-                                    >
-                                      <td className="px-3.5 py-2 font-medium">{entry.userName}</td>
-                                      <td className="px-3.5 py-2 text-center font-semibold text-ok">
-                                        {entry.score} câu
-                                      </td>
-                                      <td className="px-3.5 py-2 text-center font-semibold text-err">
-                                        {Math.max(0, entry.total - entry.score)} câu
-                                      </td>
-                                      <td className="px-3.5 py-2 text-right font-mono pencil-text-muted">
-                                        {formatTime(entry.timeSpentSeconds)}
-                                      </td>
-                                      {isAdminViewer && (
-                                        <td className="px-3.5 py-2 text-center">
-                                          <button
-                                            type="button"
-                                            onClick={() => setSelectedStudentHistoryName(entry.userName)}
-                                            className="p-1.5 rounded-lg pencil-btn pencil-btn-secondary hover:badge-accent cursor-pointer inline-flex items-center justify-center"
-                                            title="Xem lịch sử làm bài"
-                                          >
-                                            <MoreVertical className="w-4 h-4" />
-                                          </button>
-                                        </td>
-                                      )}
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
-                          </div>
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-
-                <div className="shrink-0 p-4 px-5 border-t pencil-divider flex items-center justify-between gap-3 surface-subtle">
-                  <button
-                    type="button"
-                    onClick={handleLogout}
-                    className="px-4 py-2.5 pencil-btn pencil-btn-secondary font-semibold text-sm sm:text-base flex items-center gap-2 cursor-pointer"
-                  >
-                    <LogOut className="w-4 h-4" />
-                    <span>Đăng xuất (Log Out)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowLeaderboardModal(false)}
-                    className="px-6 py-2.5 pencil-btn pencil-btn-primary font-semibold text-sm sm:text-base cursor-pointer"
-                  >
-                    Đóng
-                  </button>
-                </div>
-              </motion.div>
-            </motion.div>
-          );
-        })()}
-        </AnimatePresence>
 
         {/* Student History Modal */}
         <AnimatePresence>
@@ -1998,29 +1594,7 @@ function QuizApp() {
           )}
         </AnimatePresence>
 
-        {/* Unified Split-Pane Group & Private Chat Modal */}
-        <AnimatePresence>
-          {showChatModal && (
-            <ChatModal
-              key="chat-modal"
-              currentUserName={user.name}
-              initialTarget={chatTarget}
-              groupChannel={groupChannel}
-              customGroups={myCustomGroups}
-              dmEntries={allDmEntries}
-              messagesByChannel={messagesByChannel}
-              loadingByChannel={loadingByChannel}
-              unreadByChannel={unreadByChannel}
-              onMarkChannelRead={markChannelRead}
-              onActiveChannelChange={setActiveChatChannelId}
-              onDmOpened={recordCreatedDm}
-              onCustomGroupCreated={(ch) =>
-                setChatChannels((prev) => [ch, ...prev.filter((x) => x.channelId !== ch.channelId)])
-              }
-              onClose={() => setShowChatModal(false)}
-            />
-          )}
-        </AnimatePresence>
+
 
         {/* Knowledge Modal */}
         <AnimatePresence>
@@ -2423,6 +1997,12 @@ function QuizApp() {
                 })()}
                 </AnimatePresence>
 
+                {submitWarning && (
+                  <div className="p-3 rounded-xl status-err text-xs sm:text-sm font-semibold text-center">
+                    {submitWarning}
+                  </div>
+                )}
+
                 {/* Navigation buttons */}
                 <div className="pt-5 border-t pencil-divider-subtle flex items-center justify-between gap-3">
                   <button
@@ -2448,7 +2028,7 @@ function QuizApp() {
                   ) : (
                     <button
                       type="button"
-                      onClick={handleSubmitTest}
+                      onClick={handleManualSubmitTest}
                       className="px-6 py-2.5 pencil-btn pencil-btn-primary font-semibold text-sm sm:text-base flex items-center gap-2 cursor-pointer"
                     >
                       <CheckCircle2 className="w-4 h-4" />
@@ -2462,16 +2042,15 @@ function QuizApp() {
             {/* Right Column: Question Palette */}
             <div className="lg:col-span-1">
               <div className="pencil-box p-4 sm:p-5 space-y-4 lg:sticky lg:top-20">
-                <h4 className="font-bold text-base border-b pencil-divider-subtle pb-2.5">
-                  Danh sách câu hỏi
-                </h4>
+                <div className="flex items-center justify-between gap-2 border-b pencil-divider-subtle pb-2.5">
+                  <h4 className="font-bold text-base">Danh sách câu hỏi</h4>
+                  <span className="text-xs font-semibold pencil-text-muted tabular-nums">
+                    {currentQuestions.filter((q) => isQuestionAnswered(q, userAnswers)).length}/{currentQuestions.length}
+                  </span>
+                </div>
                 <div className="grid grid-cols-5 sm:grid-cols-8 lg:grid-cols-4 gap-2 max-h-[60vh] overflow-y-auto pr-0.5">
                   {currentQuestions.map((q, idx) => {
-                    const isAnswered =
-                      userAnswers[q.id] !== undefined &&
-                      (q.type === 'multiple-choice' ||
-                        (q.type === 'true-false' &&
-                          Object.keys(userAnswers[q.id] || {}).length > 0));
+                    const isAnswered = isQuestionAnswered(q, userAnswers);
                     const isCurrent = currentIndex === idx;
 
                     return (
@@ -2578,11 +2157,16 @@ function QuizApp() {
               </div>
 
               {(() => {
-                const finalScore = calculateScore(currentQuestions, userAnswers);
+                const totalCount = isPreviewResult
+                  ? selectedSubject.questions.length
+                  : currentQuestions.length;
+                const finalScore = isPreviewResult
+                  ? totalCount
+                  : calculateScore(currentQuestions, userAnswers);
                 const feedback = getResultFeedback(
                   selectedSubject.id,
                   finalScore,
-                  currentQuestions.length
+                  totalCount
                 );
                 const toneClass =
                   feedback.tone === 'ok'
@@ -2597,7 +2181,7 @@ function QuizApp() {
                         Số câu đúng
                       </span>
                       <span className="text-4xl font-bold">
-                        {finalScore} / {currentQuestions.length}
+                        {finalScore} / {totalCount}
                       </span>
                     </div>
 
@@ -2608,13 +2192,18 @@ function QuizApp() {
                 );
               })()}
 
-              {saveStatus === 'saving' && (
+              {isPreviewResult && (
+                <p className="text-xs font-medium pencil-text-muted">
+                  Chế độ xem trước — không lưu lên bảng xếp hạng.
+                </p>
+              )}
+              {!isPreviewResult && saveStatus === 'saving' && (
                 <p className="text-sm pencil-text-muted">Đang lưu điểm lên bảng xếp hạng...</p>
               )}
-              {saveStatus === 'saved' && (
+              {!isPreviewResult && saveStatus === 'saved' && (
                 <p className="text-sm font-semibold text-ok">Đã lưu điểm lên bảng xếp hạng.</p>
               )}
-              {saveStatus === 'error' && (
+              {!isPreviewResult && saveStatus === 'error' && (
                 <p className="text-sm text-err">
                   Chưa thể lưu điểm lên bảng xếp hạng. Vui lòng thử lại sau.
                 </p>
@@ -2623,7 +2212,10 @@ function QuizApp() {
               <div className="pt-2 flex flex-wrap justify-center gap-3">
                 <button
                   type="button"
-                  onClick={() => setTestState('idle')}
+                  onClick={() => {
+                    setIsPreviewResult(false);
+                    setTestState('idle');
+                  }}
                   className="px-7 py-3 pencil-btn pencil-btn-primary font-semibold text-base cursor-pointer"
                 >
                   Về trang chủ
@@ -2638,120 +2230,7 @@ function QuizApp() {
               </div>
             </div>
 
-            {/* Review answers detail */}
-            <div className="pencil-box p-6 sm:p-7 space-y-5">
-              <h3 className="font-bold text-xl border-b pencil-divider-subtle pb-3">
-                Chi tiết đáp án & giải thích
-              </h3>
 
-              <div className="space-y-4">
-                {currentQuestions.map((q, qIdx) => {
-                  let isCorrect = false;
-                  if (q.type === 'multiple-choice') {
-                    isCorrect = userAnswers[q.id] === q.correctAnswer;
-                  } else if (q.type === 'true-false' && q.subQuestions) {
-                    const subAns = userAnswers[q.id] || {};
-                    isCorrect = q.subQuestions.every((sq) => subAns[sq.id] === sq.correct);
-                  }
-
-                  return (
-                    <div key={q.id} className="pencil-box-muted p-4 sm:p-5 space-y-3">
-                      <div className="flex items-start justify-between gap-4">
-                        <div className="flex items-start gap-3">
-                          <span className="w-8 h-8 font-bold flex items-center justify-center rounded-lg text-sm shrink-0 badge-accent">
-                            {qIdx + 1}
-                          </span>
-                          <h4 className="font-semibold text-base leading-snug pt-0.5">{q.question}</h4>
-                        </div>
-                        <div className="shrink-0">
-                          {isCorrect ? (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold status-ok">
-                              <CheckCircle2 className="w-3.5 h-3.5" /> Đúng
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold status-err">
-                              Chưa đúng
-                            </span>
-                          )}
-                        </div>
-                      </div>
-
-                      {q.context && (
-                        <div className="pl-11 text-sm pencil-text-muted italic">{q.context}</div>
-                      )}
-                      {q.tableData && (
-                        <div className="pl-0 sm:pl-11">
-                          <QuestionTableView tableData={q.tableData} />
-                        </div>
-                      )}
-                      {q.barChartData && (
-                        <div className="pl-0 sm:pl-11">
-                          <QuestionBarChartView chartData={q.barChartData} />
-                        </div>
-                      )}
-                      {q.diagramType === 'liquid-vessels' && (
-                        <div className="pl-0 sm:pl-11">
-                          <LiquidVesselsDiagram />
-                        </div>
-                      )}
-
-                      {q.type === 'multiple-choice' && q.options && (
-                        <div className="pl-11 space-y-1.5 text-sm sm:text-base">
-                          {q.options.map((opt, oIdx) => {
-                            const isUserPick = userAnswers[q.id] === oIdx;
-                            const isRightPick = q.correctAnswer === oIdx;
-                            let style = 'pencil-text-muted';
-                            if (isRightPick) style = 'font-semibold text-ok';
-                            else if (isUserPick) style = 'italic text-err';
-
-                            return (
-                              <div key={oIdx} className={`flex items-center gap-2 ${style}`}>
-                                <span>{String.fromCharCode(65 + oIdx)}.</span>
-                                <span>{opt}</span>
-                                {isRightPick && (
-                                  <span className="text-xs font-semibold">(Đáp án đúng)</span>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {q.type === 'true-false' && q.subQuestions && (
-                        <div className="pl-11 space-y-2">
-                          {q.subQuestions.map((sq) => {
-                            const userSub = userAnswers[q.id]?.[sq.id];
-                            return (
-                              <div key={sq.id} className="text-sm sm:text-base surface-table p-3 space-y-1">
-                                <p className="font-semibold">{sq.text}</p>
-                                <p className="pencil-text-muted">
-                                  Bạn chọn:{' '}
-                                  <strong>
-                                    {userSub === undefined
-                                      ? 'Chưa chọn'
-                                      : userSub
-                                        ? 'Đúng'
-                                        : 'Sai'}
-                                  </strong>{' '}
-                                  | Đáp án chuẩn: <strong className="text-ok">{sq.correct ? 'Đúng' : 'Sai'}</strong>
-                                </p>
-                                <p className="text-xs sm:text-sm pencil-text-muted italic mt-1">
-                                  {sq.explanation}
-                                </p>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      <div className="pl-11 pt-2 border-t pencil-divider-subtle text-sm pencil-text-muted">
-                        <strong className="opacity-100">Giải thích:</strong> {q.explanation}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
           </motion.div>
         )}
       </main>
